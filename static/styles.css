@@ -547,6 +547,13 @@ body {
   gap: 10px;
 }
 
+.conn-stats-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
 /* Modals */
 .modal-backdrop {
   position: fixed;

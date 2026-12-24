@@ -18,10 +18,11 @@ from urllib.parse import parse_qs, urlparse
 
 from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import Database
-from .importer import import_bytes, import_file
+from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .runner import OutreachRunner
 from .safety import normalize_linkedin_url
 from .senders.assisted import copy_to_clipboard
+from .senders.playwright_connector import ConnectionRequestRunner
 from .senders.playwright_sender import is_playwright_available, open_login_session
 from .templating import extract_placeholders, has_unresolved_placeholders, resolve_message_for_contact
 
@@ -31,6 +32,7 @@ MAX_REQUEST_BYTES = 15 * 1024 * 1024
 
 CONTACT_ID_RE = re.compile(r"^/api/contacts/(\d+)$")
 CONTACT_ACTION_RE = re.compile(r"^/api/contacts/(\d+)/(preview|copy|open)$")
+CONNECTION_ID_RE = re.compile(r"^/api/connections/(\d+)$")
 
 
 class RunController:
@@ -152,6 +154,46 @@ class RunController:
         self._thread.start()
         return self.status()
 
+    def start_connection_run(
+        self,
+        req_ids: list[int] | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self.running:
+                raise RuntimeError("A batch run is already in progress.")
+            run_config = AppConfig(**self.config.to_dict())
+            self._stop_event.clear()
+            self.running = True
+            self.mode = "connect"
+            self.total = 0
+            self.processed = 0
+            self.events = []
+            self.summary = None
+            self.pending_confirmation = None
+            self.last_error = ""
+
+        def _worker() -> None:
+            try:
+                runner = ConnectionRequestRunner(
+                    db=self.db,
+                    config=run_config,
+                    confirm_callback=self._confirm_callback,
+                    event_callback=self._on_event,
+                    stop_event=self._stop_event,
+                )
+                runner.run(req_ids=req_ids, limit=limit)
+            except Exception as exc:
+                self._on_event({"type": "error", "message": str(exc)})
+            finally:
+                with self._lock:
+                    self.running = False
+                    self.pending_confirmation = None
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+        return self.status()
+
     def stop_run(self) -> None:
         self._stop_event.set()
         self._confirm_event.set()
@@ -231,6 +273,29 @@ def _contacts_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
         "last_error",
         "rendered_message",
     ]
+    with io.StringIO() as buf:
+        writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        return buf.getvalue().encode("utf-8-sig")
+
+
+def _connection_requests_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
+    columns = [
+        "id",
+        "full_name",
+        "first_name",
+        "last_name",
+        "company",
+        "position",
+        "profile_url",
+        "note",
+        "status",
+        "attempts",
+        "sent_at",
+        "last_error",
+        "created_at",
+    ]
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
@@ -296,6 +361,7 @@ def _make_handler(ctx: AppContext):
                     self._send_json(
                         {
                             "stats": ctx.db.get_stats(),
+                            "connection_stats": ctx.db.get_connection_stats(),
                             "config": ctx.config.to_dict(),
                             "template": tpl,
                             "placeholders": extract_placeholders(tpl_body),
@@ -359,6 +425,48 @@ def _make_handler(ctx: AppContext):
                 if path == "/api/logs":
                     limit = min(500, max(10, int(query.get("limit", ["100"])[0])))
                     self._send_json({"logs": ctx.db.list_logs(limit=limit)})
+                    return
+
+                if path == "/api/connections":
+                    status_filter = query.get("status", ["all"])[0]
+                    search = query.get("search", [""])[0]
+                    page = max(1, int(query.get("page", ["1"])[0]))
+                    page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
+                    offset = (page - 1) * page_size
+
+                    total_matching = ctx.db.count_connection_requests(status=status_filter, search=search)
+                    total_pages = max(1, (total_matching + page_size - 1) // page_size)
+                    if page > total_pages:
+                        page = total_pages
+                        offset = (page - 1) * page_size
+
+                    items = ctx.db.list_connection_requests(
+                        status=status_filter,
+                        search=search,
+                        limit=page_size,
+                        offset=offset,
+                    )
+                    self._send_json(
+                        {
+                            "requests": items,
+                            "stats": ctx.db.get_connection_stats(),
+                            "total": total_matching,
+                            "page": page,
+                            "page_size": page_size,
+                            "total_pages": total_pages,
+                        }
+                    )
+                    return
+
+                if path == "/api/connections/export":
+                    rows = ctx.db.list_connection_requests(limit=100000)
+                    data = _connection_requests_to_csv_bytes(rows)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="connection_requests_log.csv"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
 
                 if path == "/api/export":
@@ -511,6 +619,148 @@ def _make_handler(ctx: AppContext):
                     )
                     return
 
+                if path == "/api/connections":
+                    body = self._read_json()
+                    raw_bulk = str(body.get("urls_text") or "").strip()
+                    inserted = 0
+                    updated = 0
+                    skipped_sent = 0
+                    errors: list[str] = []
+
+                    if raw_bulk:
+                        lines = [ln.strip() for ln in raw_bulk.splitlines() if ln.strip()]
+                        for idx, line in enumerate(lines, start=1):
+                            try:
+                                url = normalize_linkedin_url(line)
+                                outcome, _ = ctx.db.upsert_connection_request(
+                                    {
+                                        "profile_url": url,
+                                        "note": body.get("note", ""),
+                                    },
+                                    overwrite_sent=False,
+                                )
+                                if outcome == "inserted":
+                                    inserted += 1
+                                elif outcome == "updated":
+                                    updated += 1
+                                else:
+                                    skipped_sent += 1
+                            except ValueError as exc:
+                                errors.append(f"Line {idx}: {exc}")
+                        self._send_json(
+                            {
+                                "summary": {
+                                    "inserted": inserted,
+                                    "updated": updated,
+                                    "skipped_sent": skipped_sent,
+                                    "skipped_invalid": len(errors),
+                                    "errors": errors[:20],
+                                },
+                                "stats": ctx.db.get_connection_stats(),
+                            },
+                            status=HTTPStatus.CREATED,
+                        )
+                        return
+
+                    url = normalize_linkedin_url(body.get("profile_url"))
+                    payload = {
+                        "profile_url": url,
+                        "first_name": body.get("first_name", ""),
+                        "last_name": body.get("last_name", ""),
+                        "full_name": body.get("full_name", ""),
+                        "company": body.get("company", ""),
+                        "position": body.get("position", ""),
+                        "note": body.get("note", ""),
+                    }
+                    outcome, rid = ctx.db.upsert_connection_request(payload, overwrite_sent=False)
+                    self._send_json(
+                        {
+                            "outcome": outcome,
+                            "request": ctx.db.get_connection_request(rid),
+                            "stats": ctx.db.get_connection_stats(),
+                        },
+                        status=HTTPStatus.CREATED,
+                    )
+                    return
+
+                if path == "/api/connections/import":
+                    body = self._read_json()
+                    filename = str(body.get("filename") or "targets.csv")
+                    if body.get("content_b64"):
+                        raw = base64.b64decode(body["content_b64"])
+                    elif body.get("content_text") is not None:
+                        raw = str(body["content_text"]).encode("utf-8")
+                    else:
+                        raise ValueError("Provide either 'content_b64' or 'content_text'.")
+                    suffix = Path(filename).suffix.lower()
+                    if suffix in (".xlsx", ".xlsm"):
+                        _, rows = parse_xlsx_bytes(raw)
+                    else:
+                        _, rows = parse_csv_text(raw.decode("utf-8-sig", errors="replace"))
+                    inserted = 0
+                    updated = 0
+                    skipped_sent = 0
+                    skipped_invalid = 0
+                    errors = []
+                    for line_no, row in enumerate(rows, start=2):
+                        try:
+                            mapped = map_row_to_contact(row)
+                            outcome, _ = ctx.db.upsert_connection_request(
+                                {
+                                    "profile_url": mapped["profile_url"],
+                                    "first_name": mapped["first_name"],
+                                    "last_name": mapped["last_name"],
+                                    "full_name": mapped["full_name"],
+                                    "company": mapped["company"],
+                                    "position": mapped["position"],
+                                    "note": mapped["custom_note"] or mapped["custom_message"],
+                                },
+                                overwrite_sent=False,
+                            )
+                            if outcome == "inserted":
+                                inserted += 1
+                            elif outcome == "updated":
+                                updated += 1
+                            else:
+                                skipped_sent += 1
+                        except ValueError as exc:
+                            skipped_invalid += 1
+                            errors.append(f"Row {line_no}: {exc}")
+                    ctx.db.log_event(
+                        mode="connect",
+                        status="ok",
+                        details=f"Imported {inserted} target profiles, updated {updated}, skipped {skipped_sent} existing, {skipped_invalid} invalid.",
+                    )
+                    self._send_json(
+                        {
+                            "summary": {
+                                "inserted": inserted,
+                                "updated": updated,
+                                "skipped_sent": skipped_sent,
+                                "skipped_invalid": skipped_invalid,
+                                "errors": errors[:20],
+                            },
+                            "stats": ctx.db.get_connection_stats(),
+                        }
+                    )
+                    return
+
+                if path == "/api/connections/reset":
+                    body = self._read_json()
+                    from_status = body.get("from_status", "failed")
+                    count = ctx.db.reset_connection_statuses(from_status=from_status)
+                    self._send_json({"reset": count, "stats": ctx.db.get_connection_stats()})
+                    return
+
+                if path == "/api/connections/run/start":
+                    body = self._read_json()
+                    status = ctx.runner.start_connection_run(
+                        req_ids=body.get("req_ids"),
+                        limit=body.get("limit"),
+                    )
+                    self._send_json(status)
+                    return
+
                 if path == "/api/run/start":
                     body = self._read_json()
                     status = ctx.runner.start_run(
@@ -586,6 +836,32 @@ def _make_handler(ctx: AppContext):
 
         def do_PATCH(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            conn_match = CONNECTION_ID_RE.match(parsed.path)
+            if conn_match:
+                rid = int(conn_match.group(1))
+                try:
+                    body = self._read_json()
+                    if "profile_url" in body:
+                        body["profile_url"] = normalize_linkedin_url(body["profile_url"])
+                    if body.get("status") in ("sent", "already_connected", "already_pending", "skipped"):
+                        updated = ctx.db.record_connection_outcome(
+                            rid,
+                            status=body["status"],
+                            note=str(body.get("note") or ""),
+                            details=f"Marked {body['status']} from dashboard.",
+                        )
+                    else:
+                        updated = ctx.db.update_connection_request(rid, body)
+                    if updated is None:
+                        self._send_error_json("Connection request not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"request": updated, "stats": ctx.db.get_connection_stats()})
+                except ValueError as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
             match = CONTACT_ID_RE.match(parsed.path)
             if not match:
                 self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
@@ -616,6 +892,16 @@ def _make_handler(ctx: AppContext):
 
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            conn_match = CONNECTION_ID_RE.match(parsed.path)
+            if conn_match:
+                rid = int(conn_match.group(1))
+                deleted = ctx.db.delete_connection_request(rid)
+                if not deleted:
+                    self._send_error_json("Connection request not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "stats": ctx.db.get_connection_stats()})
+                return
+
             match = CONTACT_ID_RE.match(parsed.path)
             if not match:
                 self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)

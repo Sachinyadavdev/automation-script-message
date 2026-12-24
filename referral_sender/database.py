@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = ("pending", "drafted", "sent", "skipped", "failed")
+VALID_CONNECTION_STATUSES = ("pending", "sent", "already_connected", "already_pending", "skipped", "failed")
 
 
 def utc_now_iso() -> str:
@@ -87,6 +88,25 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_send_logs_created ON send_logs(created_at);
+
+                CREATE TABLE IF NOT EXISTS connection_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_url TEXT NOT NULL UNIQUE,
+                    first_name TEXT NOT NULL DEFAULT '',
+                    last_name TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL DEFAULT '',
+                    company TEXT NOT NULL DEFAULT '',
+                    position TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    sent_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conn_req_status ON connection_requests(status);
                 """
             )
 
@@ -485,3 +505,266 @@ class Database:
             writer.writeheader()
             writer.writerows(rows)
         return path
+
+    # ------------------------------------------------------------------
+    # Connection Requests
+    # ------------------------------------------------------------------
+
+    def upsert_connection_request(self, data: dict[str, Any], overwrite_sent: bool = False) -> tuple[str, int]:
+        """Insert or update a target LinkedIn connection request keyed by profile_url."""
+        now = utc_now_iso()
+        profile_url = data["profile_url"]
+        first_name = str(data.get("first_name") or "").strip()
+        last_name = str(data.get("last_name") or "").strip()
+        full_name = str(data.get("full_name") or f"{first_name} {last_name}".strip()).strip()
+        if not first_name and full_name:
+            first_name = full_name.split()[0]
+
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT id, status FROM connection_requests WHERE profile_url = ?",
+                (profile_url,),
+            ).fetchone()
+
+            if existing is None:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO connection_requests (
+                        profile_url, first_name, last_name, full_name,
+                        company, position, note, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (
+                        profile_url,
+                        first_name,
+                        last_name,
+                        full_name,
+                        str(data.get("company") or "").strip(),
+                        str(data.get("position") or "").strip(),
+                        str(data.get("note") or data.get("custom_note") or "").strip(),
+                        now,
+                        now,
+                    ),
+                )
+                return "inserted", int(cur.lastrowid)
+
+            if existing["status"] in ("sent", "already_connected", "already_pending") and not overwrite_sent:
+                return "skipped_sent", int(existing["id"])
+
+            self._conn.execute(
+                """
+                UPDATE connection_requests SET
+                    first_name = COALESCE(NULLIF(?, ''), first_name),
+                    last_name = COALESCE(NULLIF(?, ''), last_name),
+                    full_name = COALESCE(NULLIF(?, ''), full_name),
+                    company = COALESCE(NULLIF(?, ''), company),
+                    position = COALESCE(NULLIF(?, ''), position),
+                    note = COALESCE(NULLIF(?, ''), note),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    first_name,
+                    last_name,
+                    full_name,
+                    str(data.get("company") or "").strip(),
+                    str(data.get("position") or "").strip(),
+                    str(data.get("note") or data.get("custom_note") or "").strip(),
+                    now,
+                    existing["id"],
+                ),
+            )
+            return "updated", int(existing["id"])
+
+    def list_connection_requests(
+        self,
+        status: str | None = None,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ?)")
+            params.extend([pattern, pattern, pattern, pattern])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT * FROM connection_requests
+            {where_sql}
+            ORDER BY
+                CASE status
+                    WHEN 'pending' THEN 0
+                    WHEN 'failed' THEN 1
+                    WHEN 'already_pending' THEN 2
+                    WHEN 'skipped' THEN 3
+                    WHEN 'already_connected' THEN 4
+                    WHEN 'sent' THEN 5
+                    ELSE 6
+                END,
+                id ASC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([limit, offset])
+        rows = self._conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_connection_requests(self, status: str | None = None, search: str | None = None) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ?)")
+            params.extend([pattern, pattern, pattern, pattern])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM connection_requests {where_sql}", params).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_connection_request(self, req_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM connection_requests WHERE id = ?", (req_id,)).fetchone()
+        return self._row_to_dict(row)
+
+    def update_connection_request(self, req_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {
+            "first_name",
+            "last_name",
+            "full_name",
+            "company",
+            "position",
+            "note",
+            "status",
+            "last_error",
+            "sent_at",
+            "profile_url",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if not filtered:
+            return self.get_connection_request(req_id)
+
+        if "status" in filtered and filtered["status"] not in VALID_CONNECTION_STATUSES:
+            raise ValueError(f"Invalid connection request status '{filtered['status']}'.")
+
+        if "status" in filtered and filtered["status"] == "sent" and "sent_at" not in filtered:
+            filtered["sent_at"] = utc_now_iso()
+
+        filtered["updated_at"] = utc_now_iso()
+        set_clause = ", ".join(f"{k} = ?" for k in filtered)
+        values = list(filtered.values()) + [req_id]
+
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE connection_requests SET {set_clause} WHERE id = ?", values)
+        return self.get_connection_request(req_id)
+
+    def record_connection_outcome(
+        self,
+        req_id: int,
+        status: str,
+        note: str = "",
+        details: str = "",
+        detected_name: str = "",
+    ) -> dict[str, Any] | None:
+        if status not in VALID_CONNECTION_STATUSES:
+            raise ValueError(f"Invalid connection request status '{status}'.")
+        now = utc_now_iso()
+        sent_at = now if status == "sent" else None
+        last_error = details if status == "failed" else ""
+
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT full_name, first_name, last_name FROM connection_requests WHERE id = ?",
+                (req_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+
+            full_name = existing["full_name"]
+            first_name = existing["first_name"]
+            last_name = existing["last_name"]
+            if detected_name and not full_name:
+                full_name = detected_name.strip()
+                parts = full_name.split()
+                first_name = parts[0] if parts else ""
+                last_name = " ".join(parts[1:]) if len(parts) > 1 else ""
+
+            self._conn.execute(
+                """
+                UPDATE connection_requests SET
+                    full_name = ?,
+                    first_name = ?,
+                    last_name = ?,
+                    status = ?,
+                    note = COALESCE(NULLIF(?, ''), note),
+                    last_error = ?,
+                    attempts = attempts + 1,
+                    sent_at = COALESCE(?, sent_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (full_name, first_name, last_name, status, note, last_error, sent_at, now, req_id),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO send_logs (contact_id, mode, status, message_preview, details, created_at)
+                VALUES (NULL, 'connect', ?, ?, ?, ?)
+                """,
+                (status, (f"{full_name}: {note}" if note else full_name)[:280], details, now),
+            )
+        return self.get_connection_request(req_id)
+
+    def delete_connection_request(self, req_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM connection_requests WHERE id = ?", (req_id,))
+            return cur.rowcount > 0
+
+    def reset_connection_statuses(self, from_status: str = "failed") -> int:
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            if from_status == "all_non_sent":
+                cur = self._conn.execute(
+                    "UPDATE connection_requests SET status = 'pending', last_error = '', updated_at = ? "
+                    "WHERE status NOT IN ('sent', 'already_connected', 'already_pending')",
+                    (now,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE connection_requests SET status = 'pending', last_error = '', updated_at = ? "
+                    "WHERE status = ?",
+                    (now, from_status),
+                )
+            return cur.rowcount
+
+    def count_connections_sent_today(self) -> int:
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE status = 'sent' AND sent_at LIKE ?",
+            (f"{today_prefix}%",),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_connection_stats(self) -> dict[str, Any]:
+        counts = {s: 0 for s in VALID_CONNECTION_STATUSES}
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM connection_requests GROUP BY status"
+        ).fetchall()
+        total = 0
+        for r in rows:
+            counts[r["status"]] = int(r["cnt"])
+            total += int(r["cnt"])
+        return {
+            "total": total,
+            **counts,
+            "sent_today": self.count_connections_sent_today(),
+        }

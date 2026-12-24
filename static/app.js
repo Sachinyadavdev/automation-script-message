@@ -13,6 +13,14 @@
     pageSize: 50,
     totalContacts: 0,
     totalPages: 1,
+    connStats: {},
+    connRequests: [],
+    connFilterStatus: "all",
+    connSearch: "",
+    connPage: 1,
+    connPageSize: 50,
+    connTotal: 0,
+    connTotalPages: 1,
     activeModalContact: null,
     pollTimer: null,
     wasRunning: false,
@@ -53,10 +61,13 @@
       pending: "pill-blue",
       drafted: "pill-amber",
       sent: "pill-green",
+      already_connected: "pill-info",
+      already_pending: "pill-amber",
       skipped: "pill-muted",
       failed: "pill-red",
     };
-    return `<span class="pill ${map[status] || "pill-muted"}">${esc(status)}</span>`;
+    const label = String(status || "").replaceAll("_", " ");
+    return `<span class="pill ${map[status] || "pill-muted"}">${esc(label)}</span>`;
   }
 
   function openModal(id) {
@@ -72,6 +83,8 @@
     if (tabName === "draft") {
       populatePreviewSelect();
       refreshLivePreview();
+    } else if (tabName === "connect") {
+      loadConnectionRequests();
     } else if (tabName === "logs") {
       loadLogs();
     }
@@ -209,12 +222,18 @@
     } else {
       btnRun.textContent = "Run Playwright (Review)";
     }
+    const btnConn = document.getElementById("btn-start-connect");
+    if (btnConn) {
+      btnConn.textContent =
+        behavior === "review" ? "Send Requests (Review)" : "Send Requests (Auto)";
+    }
   }
 
   function hydrateSettings() {
     const cfg = state.config || {};
     document.getElementById("cfg-mode").value = cfg.mode || "dry_run";
     document.getElementById("cfg-daily-limit").value = cfg.daily_limit ?? 15;
+    document.getElementById("cfg-conn-daily-limit").value = cfg.connection_daily_limit ?? 15;
     document.getElementById("cfg-min-delay").value = cfg.min_delay_seconds ?? 35;
     document.getElementById("cfg-max-delay").value = cfg.max_delay_seconds ?? 85;
     const behavior = getSendBehavior(cfg);
@@ -223,6 +242,16 @@
     document.getElementById("cfg-behavior-draft").checked = behavior === "draft";
     document.getElementById("cfg-headless").checked = Boolean(cfg.headless);
     document.getElementById("chk-prefer-custom").checked = cfg.prefer_custom_message !== false;
+
+    const sendNoteChk = document.getElementById("conn-send-note");
+    const noteWrap = document.getElementById("conn-note-wrap");
+    const noteTa = document.getElementById("conn-note-template");
+    if (sendNoteChk && noteWrap && noteTa) {
+      sendNoteChk.checked = Boolean(cfg.connection_send_note);
+      noteWrap.classList.toggle("hidden", !sendNoteChk.checked);
+      noteTa.value = cfg.connection_note_template || "";
+      document.getElementById("conn-note-count").textContent = `${noteTa.value.length} / 300 characters`;
+    }
     updateRunButtonLabel();
   }
 
@@ -355,28 +384,87 @@
         `
       )
       .join("");
-
-    renderPagination();
   }
 
-  function renderPagination() {
-    const info = document.getElementById("pagination-info");
-    const pageEl = document.getElementById("pagination-page");
-    const prevBtn = document.getElementById("btn-page-prev");
-    const nextBtn = document.getElementById("btn-page-next");
-    if (!info) return;
+  function renderConnectionStats() {
+    const s = state.connStats || {};
+    const limit = state.config.connection_daily_limit || 0;
+    document.getElementById("conn-stat-total").textContent = `Total: ${s.total ?? 0}`;
+    document.getElementById("conn-stat-pending").textContent = `Pending: ${s.pending ?? 0}`;
+    document.getElementById("conn-stat-sent").textContent = `Sent: ${s.sent ?? 0}`;
+    document.getElementById("conn-stat-connected").textContent = `Already Connected: ${s.already_connected ?? 0}`;
+    document.getElementById("conn-stat-already-pending").textContent = `Already Pending: ${s.already_pending ?? 0}`;
+    document.getElementById("conn-stat-failed").textContent = `Failed: ${s.failed ?? 0}`;
+    document.getElementById("conn-quota-pill").textContent =
+      `Today: ${s.sent_today ?? 0} / ${limit > 0 ? limit : "∞"}`;
+  }
 
-    const total = state.totalContacts || 0;
-    if (total === 0) {
-      info.textContent = "Showing 0 contacts";
+  function renderConnectionRequests() {
+    const tbody = document.getElementById("conn-tbody");
+    if (!state.connRequests.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No target profiles match this view. Click <strong>+ Add Profile URL(s)</strong> or import a CSV/XLSX.</td></tr>`;
     } else {
-      const start = (state.page - 1) * state.pageSize + 1;
-      const end = Math.min(total, start + state.contacts.length - 1);
-      info.textContent = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} contacts`;
+      tbody.innerHTML = state.connRequests
+        .map((r) => {
+          const titleLine = [r.position, r.company].filter(Boolean).join(" @ ") || "—";
+          const errHtml = r.last_error ? `<div class="error-note">${esc(r.last_error)}</div>` : "";
+          const notePreview = r.note
+            ? `${esc(r.note.slice(0, 72))}${r.note.length > 72 ? "…" : ""}`
+            : `<span class="muted">—</span>`;
+          return `
+            <tr data-conn-id="${r.id}">
+              <td>
+                <div class="contact-name">${esc(r.full_name || "Profile URL")}</div>
+                <a class="contact-link" href="${esc(r.profile_url)}" target="_blank" rel="noopener">${esc(r.profile_url)}</a>
+              </td>
+              <td>${esc(titleLine)}</td>
+              <td>${notePreview}${errHtml}</td>
+              <td>
+                ${statusPill(r.status)}
+                ${r.sent_at ? `<div class="muted" style="margin-top:4px;">${esc(r.sent_at.slice(0, 10))}</div>` : ""}
+              </td>
+              <td class="col-actions">
+                <div class="row-actions">
+                  ${r.status !== "sent" ? `<button class="btn btn-secondary btn-sm" data-conn-act="sent" data-id="${r.id}">Mark Sent</button>` : ""}
+                  ${r.status === "pending" ? `<button class="btn btn-ghost btn-sm" data-conn-act="skip" data-id="${r.id}">Skip</button>` : ""}
+                  <button class="btn btn-ghost btn-sm" data-conn-act="delete" data-id="${r.id}" title="Delete">×</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
     }
-    pageEl.textContent = `Page ${state.page} / ${state.totalPages}`;
-    prevBtn.disabled = state.page <= 1;
-    nextBtn.disabled = state.page >= state.totalPages;
+
+    const info = document.getElementById("conn-pagination-info");
+    const pageEl = document.getElementById("conn-pagination-page");
+    const prevBtn = document.getElementById("btn-conn-prev");
+    const nextBtn = document.getElementById("btn-conn-next");
+    if (state.connTotal === 0) {
+      info.textContent = "Showing 0 profiles";
+    } else {
+      const start = (state.connPage - 1) * state.connPageSize + 1;
+      const end = Math.min(state.connTotal, start + state.connRequests.length - 1);
+      info.textContent = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${state.connTotal.toLocaleString()} profiles`;
+    }
+    pageEl.textContent = `Page ${state.connPage} / ${state.connTotalPages}`;
+    prevBtn.disabled = state.connPage <= 1;
+    nextBtn.disabled = state.connPage >= state.connTotalPages;
+  }
+
+  async function loadConnectionRequests() {
+    const res = await api(
+      `/api/connections?status=${encodeURIComponent(state.connFilterStatus)}` +
+        `&search=${encodeURIComponent(state.connSearch)}` +
+        `&page=${state.connPage}&page_size=${state.connPageSize}`
+    );
+    state.connRequests = res.requests || [];
+    state.connStats = res.stats || {};
+    state.connTotal = res.total ?? state.connRequests.length;
+    state.connPage = res.page ?? 1;
+    state.connTotalPages = res.total_pages ?? 1;
+    renderConnectionStats();
+    renderConnectionRequests();
   }
 
   function updateRunBanner(run) {
@@ -409,13 +497,22 @@
       if (state.wasRunning) {
         state.wasRunning = false;
         loadContactsOnly();
+        loadConnectionRequests();
         if (run && run.summary) {
           const s = run.summary;
-          toast(
-            `Finished (${s.mode}): sent=${s.sent}, drafted=${s.drafted}, previewed=${s.previewed}, skipped=${s.skipped}, failed=${s.failed}` +
-              (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
-            s.failed > 0 ? "info" : "success"
-          );
+          if (run.mode === "connect") {
+            toast(
+              `Connections finished: sent=${s.sent}, already_connected=${s.already_connected}, already_pending=${s.already_pending}, skipped=${s.skipped}, failed=${s.failed}` +
+                (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
+              s.failed > 0 ? "info" : "success"
+            );
+          } else {
+            toast(
+              `Finished (${s.mode}): sent=${s.sent}, drafted=${s.drafted}, previewed=${s.previewed}, skipped=${s.skipped}, failed=${s.failed}` +
+                (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
+              s.failed > 0 ? "info" : "success"
+            );
+          }
         }
       }
       if (run && run.last_error) {
@@ -440,7 +537,10 @@
       try {
         const run = await api("/api/run/status");
         updateRunBanner(run);
-        if (run.running) await loadContactsOnly();
+        if (run.running) {
+          if (run.mode === "connect") await loadConnectionRequests();
+          else await loadContactsOnly();
+        }
       } catch (_) {
         // ignore transient poll error
       }
@@ -718,6 +818,7 @@
         const payload = {
           mode: document.getElementById("cfg-mode").value,
           daily_limit: Number(document.getElementById("cfg-daily-limit").value),
+          connection_daily_limit: Number(document.getElementById("cfg-conn-daily-limit").value),
           min_delay_seconds: Number(document.getElementById("cfg-min-delay").value),
           max_delay_seconds: Number(document.getElementById("cfg-max-delay").value),
           confirm_before_send: selected === "review",
@@ -727,6 +828,7 @@
         const res = await api("/api/config", { method: "PUT", body: JSON.stringify(payload) });
         state.config = res.config;
         renderStats();
+        renderConnectionStats();
         updateRunButtonLabel();
         const labelMap = {
           review: "Review and then send",
@@ -752,6 +854,142 @@
     });
 
     document.getElementById("btn-refresh-logs").addEventListener("click", loadLogs);
+
+    // Connection Requests tab
+    let connSearchTimer = null;
+    document.getElementById("conn-search-input").addEventListener("input", (e) => {
+      state.connSearch = e.target.value;
+      state.connPage = 1;
+      clearTimeout(connSearchTimer);
+      connSearchTimer = setTimeout(loadConnectionRequests, 220);
+    });
+    document.getElementById("conn-status-filter").addEventListener("change", (e) => {
+      state.connFilterStatus = e.target.value;
+      state.connPage = 1;
+      loadConnectionRequests();
+    });
+    document.getElementById("btn-conn-prev").addEventListener("click", () => {
+      if (state.connPage > 1) {
+        state.connPage -= 1;
+        loadConnectionRequests();
+      }
+    });
+    document.getElementById("btn-conn-next").addEventListener("click", () => {
+      if (state.connPage < state.connTotalPages) {
+        state.connPage += 1;
+        loadConnectionRequests();
+      }
+    });
+
+    document.getElementById("conn-send-note").addEventListener("change", (e) => {
+      document.getElementById("conn-note-wrap").classList.toggle("hidden", !e.target.checked);
+    });
+    document.getElementById("conn-note-template").addEventListener("input", (e) => {
+      document.getElementById("conn-note-count").textContent = `${e.target.value.length} / 300 characters`;
+    });
+    document.getElementById("btn-save-conn-note").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            connection_send_note: document.getElementById("conn-send-note").checked,
+            connection_note_template: document.getElementById("conn-note-template").value.slice(0, 300),
+          }),
+        });
+        state.config = res.config;
+        toast("Connection note settings saved.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-add-conn").addEventListener("click", () => openModal("modal-add-conn"));
+    document.getElementById("form-add-conn").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/connections", {
+          method: "POST",
+          body: JSON.stringify({
+            urls_text: document.getElementById("conn-bulk-urls").value,
+            note: document.getElementById("conn-bulk-note").value,
+          }),
+        });
+        const s = res.summary;
+        e.target.reset();
+        closeModal("modal-add-conn");
+        toast(
+          `Added ${s.inserted} profile(s), updated ${s.updated}, skipped ${s.skipped_sent} existing / ${s.skipped_invalid} invalid.`,
+          "success"
+        );
+        await loadConnectionRequests();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("file-conn-import").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        const res = await api("/api/connections/import", {
+          method: "POST",
+          body: JSON.stringify({ filename: file.name, content_b64: btoa(binary) }),
+        });
+        const s = res.summary;
+        toast(
+          `Imported ${s.inserted} target(s), updated ${s.updated}, skipped ${s.skipped_sent} existing / ${s.skipped_invalid} invalid.`,
+          "success"
+        );
+        await loadConnectionRequests();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    document.getElementById("btn-conn-reset-failed").addEventListener("click", async () => {
+      const res = await api("/api/connections/reset", {
+        method: "POST",
+        body: JSON.stringify({ from_status: "failed" }),
+      });
+      toast(`Reset ${res.reset} failed request(s) to pending.`, "info");
+      await loadConnectionRequests();
+    });
+
+    document.getElementById("btn-start-connect").addEventListener("click", async () => {
+      try {
+        const status = await api("/api/connections/run/start", { method: "POST", body: "{}" });
+        updateRunBanner(status);
+        toast("Started sending connection requests.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("conn-tbody").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-conn-act]");
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const act = btn.dataset.connAct;
+      try {
+        if (act === "sent" || act === "skip") {
+          await api(`/api/connections/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: act === "sent" ? "sent" : "skipped" }),
+          });
+        } else if (act === "delete") {
+          await api(`/api/connections/${id}`, { method: "DELETE" });
+        }
+        await loadConnectionRequests();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   }
 
   wireEvents();

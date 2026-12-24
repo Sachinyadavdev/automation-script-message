@@ -69,6 +69,7 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="queue">Outreach Queue</button>
+      <button class="tab" data-tab="connect">Connection Requests</button>
       <button class="tab" data-tab="draft">Message Draft</button>
       <button class="tab" data-tab="settings">Settings &amp; Safety</button>
       <button class="tab" data-tab="logs">Activity Log</button>
@@ -120,6 +121,83 @@
           <button id="btn-page-prev" class="btn btn-secondary btn-sm">← Prev</button>
           <span class="muted" id="pagination-page">Page 1 / 1</span>
           <button id="btn-page-next" class="btn btn-secondary btn-sm">Next →</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 1.5: CONNECTION REQUESTS -->
+    <main class="tab-panel" id="panel-connect">
+      <div class="conn-stats-row">
+        <span class="pill pill-muted" id="conn-stat-total">Total: 0</span>
+        <span class="pill pill-blue" id="conn-stat-pending">Pending: 0</span>
+        <span class="pill pill-green" id="conn-stat-sent">Sent: 0</span>
+        <span class="pill pill-info" id="conn-stat-connected">Already Connected: 0</span>
+        <span class="pill pill-amber" id="conn-stat-already-pending">Already Pending: 0</span>
+        <span class="pill pill-red" id="conn-stat-failed">Failed: 0</span>
+        <span class="pill pill-info" id="conn-quota-pill">Today: 0 / 15</span>
+      </div>
+
+      <section class="card" style="margin-bottom:12px;padding:14px 16px;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+          <label class="toggle-item" style="margin:0;">
+            <input id="conn-send-note" type="checkbox" />
+            <span><strong>Include personalized note</strong> <span class="muted">(optional, max 300 chars; falls back to no note if LinkedIn limits free notes)</span></span>
+          </label>
+          <button id="btn-save-conn-note" class="btn btn-secondary btn-sm">Save Note Settings</button>
+        </div>
+        <div id="conn-note-wrap" class="hidden" style="margin-top:10px;">
+          <textarea id="conn-note-template" class="textarea" rows="3" maxlength="300" placeholder="Hi {first_name}, I'd love to connect and follow your work at {company}!"></textarea>
+          <div class="muted" id="conn-note-count" style="margin-top:4px;">0 / 300 characters</div>
+        </div>
+      </section>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="conn-search-input" type="search" class="input search-input" placeholder="Search name, company, URL…" />
+          <select id="conn-status-filter" class="input select-sm">
+            <option value="all">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="sent">Sent</option>
+            <option value="already_connected">Already connected</option>
+            <option value="already_pending">Already pending</option>
+            <option value="skipped">Skipped</option>
+            <option value="failed">Failed</option>
+          </select>
+          <button id="btn-add-conn" class="btn btn-secondary">+ Add Profile URL(s)</button>
+          <label class="btn btn-secondary file-btn">
+            Import CSV / XLSX
+            <input id="file-conn-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
+          </label>
+          <button id="btn-conn-reset-failed" class="btn btn-secondary">Reset Failed</button>
+          <a href="/api/connections/export" class="btn btn-secondary">Export Log CSV</a>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-start-connect" class="btn btn-primary">Send Connection Requests</button>
+        </div>
+      </div>
+
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Profile</th>
+              <th>Company / Title</th>
+              <th>Note</th>
+              <th>Status</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="conn-tbody">
+            <tr><td colspan="5" class="empty-state">No target profiles added yet. Click <strong>+ Add Profile URL(s)</strong> or import a CSV/XLSX.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination-bar">
+        <span class="muted" id="conn-pagination-info">Showing 0 profiles</span>
+        <div class="pagination-controls">
+          <button id="btn-conn-prev" class="btn btn-secondary btn-sm">← Prev</button>
+          <span class="muted" id="conn-pagination-page">Page 1 / 1</span>
+          <button id="btn-conn-next" class="btn btn-secondary btn-sm">Next →</button>
         </div>
       </div>
     </main>
@@ -204,8 +282,13 @@
             </div>
 
             <div class="field">
-              <label for="cfg-daily-limit">Daily Send Limit (0 = unlimited)</label>
+              <label for="cfg-daily-limit">Daily Message Limit (0 = unlimited)</label>
               <input id="cfg-daily-limit" class="input" type="number" min="0" max="500" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-conn-daily-limit">Daily Connection Request Limit (0 = unlimited)</label>
+              <input id="cfg-conn-daily-limit" class="input" type="number" min="0" max="200" />
             </div>
 
             <div class="field">
@@ -303,14 +386,6 @@
           </tbody>
         </table>
       </div>
-      <div class="pagination-bar" id="pagination-bar">
-        <span class="muted" id="pagination-info">Showing 0 contacts</span>
-        <div class="pagination-controls">
-          <button id="btn-page-prev" class="btn btn-secondary btn-sm">← Prev</button>
-          <span class="muted" id="pagination-page">Page 1 / 1</span>
-          <button id="btn-page-next" class="btn btn-secondary btn-sm">Next →</button>
-        </div>
-      </div>
     </main>
   </div>
 
@@ -381,6 +456,33 @@
         <div class="modal-footer span-2">
           <button type="button" class="btn btn-secondary" data-close="modal-add">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Connection</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Add Connection Request Targets -->
+  <div id="modal-add-conn" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Add LinkedIn Profile URL(s) to Connect</h3>
+          <p class="muted">Paste one profile URL per line to queue multiple connection requests.</p>
+        </div>
+        <button class="icon-btn" data-close="modal-add-conn" aria-label="Close">×</button>
+      </div>
+      <form id="form-add-conn">
+        <div class="field">
+          <label for="conn-bulk-urls">LinkedIn Profile URLs *</label>
+          <textarea id="conn-bulk-urls" class="textarea" rows="7" required placeholder="https://www.linkedin.com/in/example-person-1/&#10;https://www.linkedin.com/in/example-person-2/"></textarea>
+        </div>
+        <div class="field">
+          <label for="conn-bulk-note">Optional Note (applies to these profiles if note sending is enabled, max 300 chars)</label>
+          <textarea id="conn-bulk-note" class="textarea" rows="3" maxlength="300" placeholder="Leave blank to use the default note setting."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="modal-add-conn">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add to Queue</button>
         </div>
       </form>
     </div>

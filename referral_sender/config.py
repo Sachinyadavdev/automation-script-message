@@ -19,6 +19,9 @@ class AppConfig:
 
     mode: str = "dry_run"
     daily_limit: int = 15
+    connection_daily_limit: int = 15
+    connection_send_note: bool = False
+    connection_note_template: str = ""
     min_delay_seconds: int = 35
     max_delay_seconds: int = 85
     headless: bool = False
@@ -35,6 +38,7 @@ class AppConfig:
         if self.mode not in VALID_MODES:
             raise ValueError(f"Invalid mode '{self.mode}'. Expected one of {VALID_MODES}.")
         self.daily_limit = max(0, int(self.daily_limit))
+        self.connection_daily_limit = max(0, int(self.connection_daily_limit))
         self.min_delay_seconds = max(0, int(self.min_delay_seconds))
         self.max_delay_seconds = max(self.min_delay_seconds, int(self.max_delay_seconds))
         self.port = int(self.port)
