@@ -1,0 +1,9 @@
+Hi {first_name},
+
+Hope you're doing well! {custom_note|I've been following your work at {company} and really appreciate what the team is building.}
+
+I recently came across the {target_role|Software Engineer} opening at {company} ({job_link|shared on your careers page}) and it aligns closely with my background in Python and backend systems.
+
+If you feel comfortable doing so, would you be open to referring me or sharing any advice on the role? I'd be happy to send my resume and a short summary of my relevant projects.
+
+Thanks so much for your time!

@@ -1,0 +1,4 @@
+First Name,Last Name,URL,Company,Position,Target Role,Job Link,Custom Note,Custom Message
+Priya,Sharma,https://www.linkedin.com/in/priya-sharma-example/,Acme Corp,Senior Software Engineer,Backend Engineer,https://careers.acme.example/jobs/1042,I really admired your recent post on distributed caching.,
+Arjun,Mehta,https://www.linkedin.com/in/arjun-mehta-example/,Northstar AI,Engineering Manager,Python Developer,https://northstar.example/careers/python-dev,We met briefly at the PyCon community meetup.,
+Maya,Patel,https://www.linkedin.com/in/maya-patel-example/,BrightCloud,Staff SRE,Platform Engineer,https://brightcloud.example/jobs/88,,"Hi Maya, hope you're doing great! I noticed BrightCloud is hiring a Platform Engineer (https://brightcloud.example/jobs/88). Would you be open to sharing a quick referral or pointing me to the hiring manager? Happy to send over my resume!"

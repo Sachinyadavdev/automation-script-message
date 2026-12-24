@@ -1,0 +1,14 @@
+# Core app (web dashboard, CLI, SQLite tracking, CSV import, dry-run & assisted modes)
+# uses only the Python standard library — no required installs!
+
+# Optional: Browser automation mode (requires: playwright install chromium)
+playwright>=1.49.0
+
+# Optional: Excel (.xlsx) import support
+openpyxl>=3.1.5
+
+# Optional: Cross-platform clipboard fallback (Windows uses built-in clip/PowerShell automatically)
+pyperclip>=1.9.0
+
+# Optional: Testing (tests also run cleanly with stdlib: python -m unittest)
+pytest>=8.3.0

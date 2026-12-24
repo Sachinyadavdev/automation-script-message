@@ -1,0 +1,15 @@
+{
+  "mode": "dry_run",
+  "daily_limit": 15,
+  "min_delay_seconds": 35,
+  "max_delay_seconds": 85,
+  "headless": false,
+  "confirm_before_send": true,
+  "draft_only": false,
+  "prefer_custom_message": true,
+  "db_path": "data/referrals.db",
+  "profile_dir": "data/browser_profile",
+  "screenshots_dir": "data/debug_screenshots",
+  "host": "127.0.0.1",
+  "port": 8765
+}
