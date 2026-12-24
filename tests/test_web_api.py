@@ -49,9 +49,11 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(sample["summary"]["inserted"], 3)
 
-        status, contacts_res = self._req("GET", "/api/contacts")
+        status, contacts_res = self._req("GET", "/api/contacts?page=1&page_size=2")
         self.assertEqual(status, 200)
-        self.assertEqual(len(contacts_res["contacts"]), 3)
+        self.assertEqual(len(contacts_res["contacts"]), 2)
+        self.assertEqual(contacts_res["total"], 3)
+        self.assertEqual(contacts_res["total_pages"], 2)
         self.assertTrue(all(c["preview_valid"] for c in contacts_res["contacts"]))
 
         cid = contacts_res["contacts"][0]["id"]

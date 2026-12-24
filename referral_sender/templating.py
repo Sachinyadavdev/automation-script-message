@@ -11,6 +11,42 @@ from .safety import sanitize_message_text
 
 KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 UNRESOLVED_RE = re.compile(r"\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*(?:\|[^{}]*)?\}")
+TITLE_PREFIX_RE = re.compile(
+    r"^(?:(?:mr|mrs|ms|miss|dr|prof|er|engr|adv|ca|cs|cma|capt|col|maj|sir|md|shri|smt|sri)(?:\.\s*|\s+))+",
+    re.IGNORECASE,
+)
+
+
+def compute_greeting_name(first_name: str, full_name: str = "") -> str:
+    """Clean a LinkedIn first name for friendly greetings.
+
+    Handles common export quirks like 'Er.Rahul', 'Adv. Amit', 'A. Sanjana',
+    'KULDEEP KUMAR', and 'HEMADRI' while leaving normal names intact.
+    """
+    raw = (first_name or full_name or "").strip()
+    if not raw:
+        return ""
+
+    # Strip leading honorific/professional prefixes such as Er., Dr., Adv., CA
+    cleaned = TITLE_PREFIX_RE.sub("", raw).strip()
+    if not cleaned:
+        cleaned = raw
+
+    # Replace dots stuck between initials/names (e.g. 'A. Sanjana' -> 'Sanjana')
+    tokens = [t.strip(".,;:|()-_/") for t in re.split(r"[\s]+", cleaned)]
+    tokens = [t for t in tokens if t]
+    chosen = ""
+    for tok in tokens:
+        if len(tok) > 1:
+            chosen = tok
+            break
+    if not chosen and tokens:
+        chosen = tokens[0]
+
+    # Fix ALL-CAPS or all-lowercase single words (preserve intentional camel/mixed case like McDonald)
+    if chosen and (chosen.isupper() or chosen.islower()):
+        chosen = chosen.capitalize()
+    return chosen
 
 
 @dataclass
@@ -185,6 +221,7 @@ def build_contact_context(contact: dict[str, Any]) -> dict[str, str]:
 
     canonical = {
         "first_name": first_name,
+        "greeting_name": compute_greeting_name(first_name, full_name),
         "last_name": last_name,
         "full_name": full_name,
         "name": full_name,

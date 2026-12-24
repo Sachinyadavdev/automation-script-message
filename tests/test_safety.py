@@ -42,6 +42,24 @@ class TestSafety(unittest.TestCase):
         self.assertFalse(validate_message_length("   ")[0])
         self.assertFalse(validate_message_length("a" * 8001)[0])
 
+    def test_playwright_browser_channel_fallback(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from referral_sender.senders.playwright_sender import _launch_browser_context
+
+        calls = []
+
+        def fake_launch(**kwargs):
+            calls.append(kwargs.get("channel"))
+            if kwargs.get("channel") is None:
+                raise RuntimeError("Executable doesn't exist at C:\\ms-playwright\\chrome.exe")
+            return "fake-context"
+
+        pw = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=fake_launch))
+        result = _launch_browser_context(pw, Path("data/browser_profile"), headless=False)
+        self.assertEqual(result, "fake-context")
+        self.assertEqual(calls, [None, "chrome"])
+
 
 if __name__ == "__main__":
     unittest.main()

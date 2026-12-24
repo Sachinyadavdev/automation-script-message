@@ -234,6 +234,25 @@ class Database:
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def count_contacts(self, status: str | None = None, search: str | None = None) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            clauses.append(
+                "(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR target_role LIKE ? OR profile_url LIKE ?)"
+            )
+            params.extend([pattern, pattern, pattern, pattern, pattern])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM contacts {where_sql}", params).fetchone()
+        return int(row["cnt"]) if row else 0
+
     def get_contact(self, contact_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM contacts WHERE id = ?", (contact_id,)).fetchone()
         return self._row_to_dict(row)

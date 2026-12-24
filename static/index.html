@@ -114,6 +114,14 @@
           </tbody>
         </table>
       </div>
+      <div class="pagination-bar" id="pagination-bar">
+        <span class="muted" id="pagination-info">Showing 0 contacts</span>
+        <div class="pagination-controls">
+          <button id="btn-page-prev" class="btn btn-secondary btn-sm">← Prev</button>
+          <span class="muted" id="pagination-page">Page 1 / 1</span>
+          <button id="btn-page-next" class="btn btn-secondary btn-sm">Next →</button>
+        </div>
+      </div>
     </main>
 
     <!-- TAB 2: MESSAGE DRAFT -->
@@ -135,6 +143,7 @@
 
           <div class="chip-row" id="placeholder-chips">
             <span class="chip-hint">Insert:</span>
+            <button type="button" class="chip" data-insert="{greeting_name}" title="Cleans prefixes like Er./Dr./Adv. and ALL CAPS">{greeting_name}</button>
             <button type="button" class="chip" data-insert="{first_name}">{first_name}</button>
             <button type="button" class="chip" data-insert="{full_name}">{full_name}</button>
             <button type="button" class="chip" data-insert="{company}">{company}</button>
@@ -274,6 +283,14 @@
             <tr><td colspan="5" class="empty-state">No activity yet.</td></tr>
           </tbody>
         </table>
+      </div>
+      <div class="pagination-bar" id="pagination-bar">
+        <span class="muted" id="pagination-info">Showing 0 contacts</span>
+        <div class="pagination-controls">
+          <button id="btn-page-prev" class="btn btn-secondary btn-sm">← Prev</button>
+          <span class="muted" id="pagination-page">Page 1 / 1</span>
+          <button id="btn-page-next" class="btn btn-secondary btn-sm">Next →</button>
+        </div>
       </div>
     </main>
   </div>

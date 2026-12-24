@@ -496,6 +496,20 @@ body {
 
 .button-stack { display: flex; gap: 8px; }
 
+.pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+.pagination-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 /* Modals */
 .modal-backdrop {
   position: fixed;

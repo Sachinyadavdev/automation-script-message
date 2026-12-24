@@ -9,6 +9,10 @@
     playwrightAvailable: false,
     filterStatus: "all",
     search: "",
+    page: 1,
+    pageSize: 50,
+    totalContacts: 0,
+    totalPages: 1,
     activeModalContact: null,
     pollTimer: null,
     wasRunning: false,
@@ -164,6 +168,28 @@
         `;
       })
       .join("");
+
+    renderPagination();
+  }
+
+  function renderPagination() {
+    const info = document.getElementById("pagination-info");
+    const pageEl = document.getElementById("pagination-page");
+    const prevBtn = document.getElementById("btn-page-prev");
+    const nextBtn = document.getElementById("btn-page-next");
+    if (!info) return;
+
+    const total = state.totalContacts || 0;
+    if (total === 0) {
+      info.textContent = "Showing 0 contacts";
+    } else {
+      const start = (state.page - 1) * state.pageSize + 1;
+      const end = Math.min(total, start + state.contacts.length - 1);
+      info.textContent = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} contacts`;
+    }
+    pageEl.textContent = `Page ${state.page} / ${state.totalPages}`;
+    prevBtn.disabled = state.page <= 1;
+    nextBtn.disabled = state.page >= state.totalPages;
   }
 
   function hydrateSettings() {
@@ -244,17 +270,25 @@
   async function loadStateAndContacts() {
     const [st, cs] = await Promise.all([
       api("/api/state"),
-      api(`/api/contacts?status=${encodeURIComponent(state.filterStatus)}&search=${encodeURIComponent(state.search)}`),
+      api(
+        `/api/contacts?status=${encodeURIComponent(state.filterStatus)}` +
+          `&search=${encodeURIComponent(state.search)}` +
+          `&page=${state.page}&page_size=${state.pageSize}`
+      ),
     ]);
     state.stats = st.stats;
     state.config = st.config;
     state.template = st.template;
     state.playwrightAvailable = st.playwright_available;
     state.contacts = cs.contacts;
+    state.totalContacts = cs.total ?? cs.contacts.length;
+    state.page = cs.page ?? 1;
+    state.totalPages = cs.total_pages ?? 1;
 
     renderStats();
     renderPlaywrightStatus();
     renderContacts();
+    renderPagination();
     hydrateSettings();
     hydrateTemplate();
     updateRunBanner(st.run);
@@ -263,12 +297,20 @@
   async function loadContactsOnly() {
     const [st, cs] = await Promise.all([
       api("/api/state"),
-      api(`/api/contacts?status=${encodeURIComponent(state.filterStatus)}&search=${encodeURIComponent(state.search)}`),
+      api(
+        `/api/contacts?status=${encodeURIComponent(state.filterStatus)}` +
+          `&search=${encodeURIComponent(state.search)}` +
+          `&page=${state.page}&page_size=${state.pageSize}`
+      ),
     ]);
     state.stats = st.stats;
     state.contacts = cs.contacts;
+    state.totalContacts = cs.total ?? cs.contacts.length;
+    state.page = cs.page ?? 1;
+    state.totalPages = cs.total_pages ?? 1;
     renderStats();
     renderContacts();
+    renderPagination();
   }
 
   async function loadLogs() {
@@ -291,6 +333,28 @@
         `
       )
       .join("");
+
+    renderPagination();
+  }
+
+  function renderPagination() {
+    const info = document.getElementById("pagination-info");
+    const pageEl = document.getElementById("pagination-page");
+    const prevBtn = document.getElementById("btn-page-prev");
+    const nextBtn = document.getElementById("btn-page-next");
+    if (!info) return;
+
+    const total = state.totalContacts || 0;
+    if (total === 0) {
+      info.textContent = "Showing 0 contacts";
+    } else {
+      const start = (state.page - 1) * state.pageSize + 1;
+      const end = Math.min(total, start + state.contacts.length - 1);
+      info.textContent = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} contacts`;
+    }
+    pageEl.textContent = `Page ${state.page} / ${state.totalPages}`;
+    prevBtn.disabled = state.page <= 1;
+    nextBtn.disabled = state.page >= state.totalPages;
   }
 
   function updateRunBanner(run) {
@@ -384,6 +448,7 @@
     document.querySelectorAll(".stat-card").forEach((card) => {
       card.addEventListener("click", () => {
         state.filterStatus = card.dataset.filter;
+        state.page = 1;
         document.getElementById("status-filter").value = state.filterStatus;
         switchTab("queue");
         loadContactsOnly();
@@ -394,12 +459,28 @@
     let searchTimer = null;
     document.getElementById("search-input").addEventListener("input", (e) => {
       state.search = e.target.value;
+      state.page = 1;
       clearTimeout(searchTimer);
       searchTimer = setTimeout(loadContactsOnly, 220);
     });
     document.getElementById("status-filter").addEventListener("change", (e) => {
       state.filterStatus = e.target.value;
+      state.page = 1;
       loadContactsOnly();
+    });
+
+    // Pagination
+    document.getElementById("btn-page-prev").addEventListener("click", () => {
+      if (state.page > 1) {
+        state.page -= 1;
+        loadContactsOnly();
+      }
+    });
+    document.getElementById("btn-page-next").addEventListener("click", () => {
+      if (state.page < state.totalPages) {
+        state.page += 1;
+        loadContactsOnly();
+      }
     });
 
     // Import file

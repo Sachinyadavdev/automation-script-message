@@ -63,6 +63,39 @@ def _import_sync_playwright():
         ) from exc
 
 
+def _launch_browser_context(pw, profile_path: Path, headless: bool):
+    """Launch Playwright Chromium, falling back to system Chrome or Edge if needed."""
+    last_error: Exception | None = None
+    attempts: list[str | None] = [None, "chrome", "msedge"]
+
+    for channel in attempts:
+        kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile_path),
+            "headless": headless,
+            "viewport": {"width": 1280, "height": 860},
+        }
+        if channel is not None:
+            kwargs["channel"] = channel
+        try:
+            return pw.chromium.launch_persistent_context(**kwargs)
+        except Exception as exc:
+            last_error = exc
+            msg = str(exc).lower()
+            is_missing_browser = (
+                "executable doesn't exist" in msg
+                or "browser distribution" in msg
+                or "is not installed" in msg
+                or "chromium distribution" in msg
+            )
+            if not is_missing_browser:
+                raise
+
+    raise RuntimeError(
+        "No compatible Chromium browser was found for Playwright (checked bundled Chromium, Chrome, and Edge). "
+        "Run `python -m playwright install chromium` and try again."
+    ) from last_error
+
+
 def open_login_session(profile_dir: Path | str, wait_callback=None) -> None:
     """Open a visible Chromium window so the user can sign into LinkedIn manually."""
     sync_playwright = _import_sync_playwright()
@@ -70,11 +103,7 @@ def open_login_session(profile_dir: Path | str, wait_callback=None) -> None:
     profile_path.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as pw:
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=str(profile_path),
-            headless=False,
-            viewport={"width": 1280, "height": 860},
-        )
+        context = _launch_browser_context(pw, profile_path, headless=False)
         page = context.pages[0] if context.pages else context.new_page()
         page.goto(LINKEDIN_LOGIN, wait_until="domcontentloaded", timeout=45000)
 
@@ -117,16 +146,16 @@ class PlaywrightSender:
         self.screenshots_dir.mkdir(parents=True, exist_ok=True)
 
         self._pw = sync_playwright().start()
-        self._context = self._pw.chromium.launch_persistent_context(
-            user_data_dir=str(self.profile_dir),
-            headless=self.headless,
-            viewport={"width": 1280, "height": 860},
-        )
-        self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
-        self._page.set_default_timeout(15000)
+        try:
+            self._context = _launch_browser_context(self._pw, self.profile_dir, headless=self.headless)
+            self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            self._page.set_default_timeout(15000)
 
-        self._page.goto(LINKEDIN_HOME, wait_until="domcontentloaded", timeout=45000)
-        self._check_auth_gate()
+            self._page.goto(LINKEDIN_HOME, wait_until="domcontentloaded", timeout=45000)
+            self._check_auth_gate()
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         try:

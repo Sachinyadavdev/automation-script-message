@@ -308,7 +308,22 @@ def _make_handler(ctx: AppContext):
                 if path == "/api/contacts":
                     status_filter = query.get("status", ["all"])[0]
                     search = query.get("search", [""])[0]
-                    contacts = ctx.db.list_contacts(status=status_filter, search=search, limit=2000)
+                    page = max(1, int(query.get("page", ["1"])[0]))
+                    page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
+                    offset = (page - 1) * page_size
+
+                    total_matching = ctx.db.count_contacts(status=status_filter, search=search)
+                    total_pages = max(1, (total_matching + page_size - 1) // page_size)
+                    if page > total_pages:
+                        page = total_pages
+                        offset = (page - 1) * page_size
+
+                    contacts = ctx.db.list_contacts(
+                        status=status_filter,
+                        search=search,
+                        limit=page_size,
+                        offset=offset,
+                    )
                     tpl = ctx.db.get_active_template()
                     tpl_body = tpl["body"] if tpl else ""
                     for contact in contacts:
@@ -322,7 +337,15 @@ def _make_handler(ctx: AppContext):
                         contact["preview_source"] = rendered.source
                         contact["preview_missing"] = rendered.missing_keys
                         contact["preview_valid"] = rendered.is_valid and not unresolved
-                    self._send_json({"contacts": contacts})
+                    self._send_json(
+                        {
+                            "contacts": contacts,
+                            "total": total_matching,
+                            "page": page,
+                            "page_size": page_size,
+                            "total_pages": total_pages,
+                        }
+                    )
                     return
 
                 if path == "/api/template":

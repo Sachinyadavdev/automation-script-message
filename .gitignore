@@ -11,6 +11,9 @@ env/
 config.json
 data/*
 !data/.gitkeep
+samples/Connections.csv
+samples/*_real.csv
+
 
 # OS / Editor
 .DS_Store

@@ -2,6 +2,7 @@ import json
 import unittest
 
 from referral_sender.templating import (
+    compute_greeting_name,
     extract_placeholders,
     has_unresolved_placeholders,
     render_template,
@@ -50,6 +51,17 @@ class TestTemplating(unittest.TestCase):
         res_tpl = resolve_message_for_contact(contact, "Default {first_name}", prefer_custom_message=False)
         self.assertEqual(res_tpl.source, "template")
         self.assertEqual(res_tpl.text, "Default Maya")
+
+    def test_compute_greeting_name(self):
+        self.assertEqual(compute_greeting_name("Er.Rahul"), "Rahul")
+        self.assertEqual(compute_greeting_name("Adv. Amit"), "Amit")
+        self.assertEqual(compute_greeting_name("A. Sanjana"), "Sanjana")
+        self.assertEqual(compute_greeting_name("KULDEEP KUMAR"), "Kuldeep")
+        self.assertEqual(compute_greeting_name("HEMADRI"), "Hemadri")
+        # Must NOT strip prefixes from normal names without dot/space
+        self.assertEqual(compute_greeting_name("Erik"), "Erik")
+        self.assertEqual(compute_greeting_name("Drew"), "Drew")
+        self.assertEqual(compute_greeting_name("Sriram"), "Sriram")
 
 
 if __name__ == "__main__":
