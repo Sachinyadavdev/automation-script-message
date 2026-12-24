@@ -146,6 +146,33 @@ def _extract_location_from_lines(lines: list[str]) -> str:
     return ""
 
 
+def _looks_like_job_title(text: str) -> bool:
+    low = (text or "").strip().lower()
+    title_words = (
+        "founder",
+        "co-founder",
+        "ceo",
+        "cto",
+        "cfo",
+        "coo",
+        "chief ",
+        "manager",
+        "director",
+        "engineer",
+        "developer",
+        "architect",
+        "analyst",
+        "consultant",
+        "associate",
+        "president",
+        "lead",
+        "head of",
+        "specialist",
+        "intern",
+    )
+    return any(low == w or (len(low) < 40 and w in low and " at " not in low and "@" not in low) for w in title_words)
+
+
 def _extract_company_from_designation(designation: str) -> str:
     """Best-effort company extraction from headlines like 'Founder at Acme | ...' or 'SWE @ Google'."""
     if not designation:
@@ -512,7 +539,7 @@ class NetworkInsightsDB:
                     twitter = COALESCE(NULLIF(?, ''), twitter),
                     other_info_json = CASE WHEN ? != '{}' THEN ? ELSE other_info_json END,
                     contact_info_loaded = CASE WHEN ? = 1 THEN 1 ELSE contact_info_loaded END,
-                    contact_info_error = CASE WHEN ? = 1 THEN ? ELSE contact_info_error END,
+                    contact_info_error = CASE WHEN ? = 1 OR ? != '' THEN ? ELSE contact_info_error END,
                     last_synced_at = ?
                 WHERE id = ?
                 """,
@@ -534,6 +561,7 @@ class NetworkInsightsDB:
                     other_json,
                     loaded,
                     loaded,
+                    str(data.get("contact_info_error") or "").strip(),
                     str(data.get("contact_info_error") or "").strip(),
                     now,
                     existing["id"],
@@ -1105,73 +1133,100 @@ class NetworkInsightsScraper:
             top_lines = profile_meta.get("topLines") or []
             designation_val = str(profile_meta.get("designation") or "").strip() or _extract_headline_from_lines(top_lines, name_val)
             loc_val = str(profile_meta.get("location") or "").strip() or _extract_location_from_lines(top_lines)
-            comp = str(profile_meta.get("company") or "").strip()
-            if not comp or len(comp) > 80 or "\n" in comp:
-                comp = _extract_company_from_designation(designation_val or person.get("designation", ""))
+            dom_comp = str(profile_meta.get("company") or "").strip()
+            if not dom_comp or len(dom_comp) > 80 or "\n" in dom_comp or _looks_like_job_title(dom_comp):
+                comp = _extract_company_from_designation(designation_val or person.get("designation", "")) or (
+                    dom_comp if (dom_comp and not _looks_like_job_title(dom_comp) and len(dom_comp) <= 80) else ""
+                )
+            else:
+                comp = dom_comp
 
             data["full_name"] = name_val
             data["designation"] = designation_val
             data["location"] = loc_val
             data["company"] = comp
 
-        # 2) Open the Contact Info overlay (prefer clicking "Contact info" on the loaded profile,
-        #    falling back to direct /overlay/contact-info/ navigation).
-        opened_overlay = False
+        def _poll_contact_modal(timeout_s: float) -> dict[str, Any]:
+            result = {"found": False, "text": "", "mailto": [], "tel": [], "extLinks": []}
+            header_seen_at: float | None = None
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                self._check_auth_gate()
+                result = self._page.evaluate(
+                    """() => {
+                        const candidates = Array.from(document.querySelectorAll(
+                            "div.artdeco-modal, div[role='dialog'], div[data-test-modal-container], dialog, section.pv-contact-info"
+                        ));
+                        for (const el of candidates) {
+                            if (el.closest('.msg-overlay-container') || el.classList.contains('msg-overlay-conversation-bubble')) {
+                                continue;
+                            }
+                            const style = window.getComputedStyle(el);
+                            if (style.display === 'none' || style.visibility === 'hidden') continue;
+                            const t = (el.innerText || '').trim();
+                            const low = t.toLowerCase();
+                            if (!t) continue;
+                            const isContactModal = (
+                                low.includes('contact info')
+                                || el.classList.contains('pv-contact-info')
+                                || Boolean(el.querySelector('section.pv-contact-info, section.pv-contact-info__contact-type'))
+                            );
+                            if (!isContactModal) continue;
+
+                            const mailto = Array.from(el.querySelectorAll("a[href^='mailto:']"))
+                                .map(a => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())
+                                .filter(Boolean);
+                            const tel = Array.from(el.querySelectorAll("a[href^='tel:']"))
+                                .map(a => (a.getAttribute('href') || '').replace(/^tel:/i, '').trim())
+                                .filter(Boolean);
+                            const extLinks = Array.from(el.querySelectorAll("a[href^='http']"))
+                                .map(a => (a.getAttribute('href') || '').trim())
+                                .filter(h => h && (!h.toLowerCase().includes('linkedin.com/') || h.toLowerCase().includes('linkedin.com/redir/')));
+                            const hasRealData = (
+                                mailto.length > 0
+                                || tel.length > 0
+                                || low.includes('email')
+                                || low.includes('phone')
+                                || low.includes('website')
+                                || low.includes('birthday')
+                                || low.includes('address')
+                            );
+                            return { found: true, hasRealData, text: t, mailto, tel, extLinks };
+                        }
+                        return { found: false, hasRealData: false, text: '', mailto: [], tel: [], extLinks: [] };
+                    }"""
+                )
+                if result and result.get("found"):
+                    # Wait briefly after the Contact Info header appears so async Email/Phone fields finish hydrating
+                    if result.get("hasRealData"):
+                        return result
+                    if header_seen_at is None:
+                        header_seen_at = time.monotonic()
+                    elif time.monotonic() - header_seen_at >= 1.5:
+                        return result
+                time.sleep(0.3)
+            return result
+
+        # 2) Open Contact Info overlay: click "Contact info" -> fallback direct URL -> 1 clean reload retry
+        clicked_overlay = False
         try:
             ci_link = self._page.locator("main a[href*='overlay/contact-info'], main a:has-text('Contact info'), main button:has-text('Contact info')").first
             if ci_link.is_visible(timeout=1800):
                 ci_link.click(timeout=3000)
-                opened_overlay = True
+                clicked_overlay = True
         except Exception:
-            opened_overlay = False
+            clicked_overlay = False
 
-        if not opened_overlay:
-            contact_url = profile_url + "overlay/contact-info/"
+        overlay_data = _poll_contact_modal(3.2) if clicked_overlay else {"found": False}
+        contact_url = profile_url + "overlay/contact-info/"
+        if not overlay_data.get("found"):
             self._page.goto(contact_url, wait_until="domcontentloaded", timeout=45000)
-
-        # Wait specifically for the Contact Info modal (never match messaging chat overlay bubbles!)
-        overlay_data = None
-        deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline:
-            self._check_auth_gate()
-            overlay_data = self._page.evaluate(
-                """() => {
-                    const candidates = Array.from(document.querySelectorAll(
-                        "div.artdeco-modal, div[role='dialog'], dialog, section.pv-contact-info"
-                    ));
-                    for (const el of candidates) {
-                        if (el.closest('.msg-overlay-container') || el.classList.contains('msg-overlay-conversation-bubble')) {
-                            continue;
-                        }
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden') continue;
-                        const t = (el.innerText || '').trim();
-                        const low = t.toLowerCase();
-                        if (!t) continue;
-                        // Require Contact Info heading or explicit mailto/tel/profile section inside modal
-                        const hasHeader = low.includes('contact info') || low.includes('pv-contact-info');
-                        const hasFields = low.includes('email') || low.includes('phone') || low.includes('website') || low.includes('birthday') || el.querySelector("a[href^='mailto:'], a[href^='tel:']");
-                        if (!hasHeader && !hasFields) continue;
-                        // Avoid returning an empty skeleton modal while LinkedIn is still loading fields
-                        if (t.length < 30 && !hasFields) continue;
-
-                        const mailto = Array.from(el.querySelectorAll("a[href^='mailto:']"))
-                            .map(a => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())
-                            .filter(Boolean);
-                        const tel = Array.from(el.querySelectorAll("a[href^='tel:']"))
-                            .map(a => (a.getAttribute('href') || '').replace(/^tel:/i, '').trim())
-                            .filter(Boolean);
-                        const extLinks = Array.from(el.querySelectorAll("a[href^='http']"))
-                            .map(a => (a.getAttribute('href') || '').trim())
-                            .filter(h => h && (!h.toLowerCase().includes('linkedin.com/') || h.toLowerCase().includes('linkedin.com/redir/')));
-                        return { found: true, text: t, mailto, tel, extLinks };
-                    }
-                    return { found: false, text: '', mailto: [], tel: [], extLinks: [] };
-                }"""
-            )
-            if overlay_data and overlay_data.get("found"):
-                break
-            time.sleep(0.35)
+            overlay_data = _poll_contact_modal(6.0)
+        if not overlay_data.get("found"):
+            # Final automatic retry with full page load wait for slow LinkedIn responses
+            time.sleep(1.0)
+            self._page.goto(contact_url, wait_until="load", timeout=45000)
+            overlay_data = _poll_contact_modal(7.5)
 
         if overlay_data and overlay_data.get("found"):
             parsed = parse_contact_info_text(overlay_data.get("text") or "", allow_regex_fallback=True)
@@ -1186,7 +1241,9 @@ class NetworkInsightsScraper:
                     parsed["website"] = ", ".join(dict.fromkeys(unwrapped[:3]))
             data.update(parsed)
         else:
-            data["contact_info_error"] = "Contact Info modal did not load."
+            # Leave contact_info_loaded=0 so transient failures are retried automatically next run
+            data["contact_info_loaded"] = 0
+            data["contact_info_error"] = "Contact Info modal did not load (will retry automatically)."
         return data
 
 
