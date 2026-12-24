@@ -219,15 +219,34 @@
             </div>
           </div>
 
+          <div class="field send-behavior-group">
+            <label>Playwright Send Behavior</label>
+            <div class="radio-card-list" role="radiogroup" aria-label="Playwright Send Behavior">
+              <label class="radio-card">
+                <input type="radio" name="pw-send-behavior" id="cfg-behavior-review" value="review" checked />
+                <span>
+                  <strong>Review and then send</strong> <span class="pill pill-green" style="margin-left:4px;">Recommended</span>
+                  <span class="radio-desc">Pauses after typing each message so you can approve, keep as draft, or skip.</span>
+                </span>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="pw-send-behavior" id="cfg-behavior-auto" value="auto" />
+                <span>
+                  <strong>Full automation (send without review)</strong>
+                  <span class="radio-desc">Verifies the recipient, types the message, and clicks Send automatically using your daily limit and delays.</span>
+                </span>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="pw-send-behavior" id="cfg-behavior-draft" value="draft" />
+                <span>
+                  <strong>Draft only (do not send)</strong>
+                  <span class="radio-desc">Types the message into each verified LinkedIn chat without clicking Send.</span>
+                </span>
+              </label>
+            </div>
+          </div>
+
           <div class="toggle-list">
-            <label class="toggle-item">
-              <input id="cfg-confirm" type="checkbox" />
-              <span><strong>Confirm before sending each message</strong> — pause for review in Playwright mode</span>
-            </label>
-            <label class="toggle-item">
-              <input id="cfg-draft-only" type="checkbox" />
-              <span><strong>Draft-only mode</strong> — type the message into LinkedIn without clicking Send</span>
-            </label>
             <label class="toggle-item">
               <input id="cfg-headless" type="checkbox" />
               <span><strong>Headless browser</strong> — run Playwright invisibly (not recommended for first runs)</span>

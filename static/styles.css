@@ -399,6 +399,43 @@ body {
   cursor: pointer;
 }
 
+.send-behavior-group {
+  margin-top: 4px;
+}
+.radio-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  cursor: pointer;
+  font-size: 13px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.radio-card:hover {
+  border-color: #cbd5e1;
+}
+.radio-card:has(input:checked) {
+  border-color: var(--primary);
+  background: #eff6ff;
+}
+.radio-card input[type="radio"] {
+  margin-top: 3px;
+}
+.radio-desc {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 /* Tables */
 .data-table {
   width: 100%;

@@ -192,16 +192,38 @@
     nextBtn.disabled = state.page >= state.totalPages;
   }
 
+  function getSendBehavior(cfg) {
+    if (cfg.draft_only) return "draft";
+    if (cfg.confirm_before_send) return "review";
+    return "auto";
+  }
+
+  function updateRunButtonLabel() {
+    const btnRun = document.getElementById("btn-start-playwright");
+    if (!btnRun) return;
+    const behavior = getSendBehavior(state.config || {});
+    if (behavior === "draft") {
+      btnRun.textContent = "Run Playwright (Draft Only)";
+    } else if (behavior === "auto") {
+      btnRun.textContent = "Run Playwright (Auto-Send)";
+    } else {
+      btnRun.textContent = "Run Playwright (Review)";
+    }
+  }
+
   function hydrateSettings() {
     const cfg = state.config || {};
     document.getElementById("cfg-mode").value = cfg.mode || "dry_run";
     document.getElementById("cfg-daily-limit").value = cfg.daily_limit ?? 15;
     document.getElementById("cfg-min-delay").value = cfg.min_delay_seconds ?? 35;
     document.getElementById("cfg-max-delay").value = cfg.max_delay_seconds ?? 85;
-    document.getElementById("cfg-confirm").checked = Boolean(cfg.confirm_before_send);
-    document.getElementById("cfg-draft-only").checked = Boolean(cfg.draft_only);
+    const behavior = getSendBehavior(cfg);
+    document.getElementById("cfg-behavior-review").checked = behavior === "review";
+    document.getElementById("cfg-behavior-auto").checked = behavior === "auto";
+    document.getElementById("cfg-behavior-draft").checked = behavior === "draft";
     document.getElementById("cfg-headless").checked = Boolean(cfg.headless);
     document.getElementById("chk-prefer-custom").checked = cfg.prefer_custom_message !== false;
+    updateRunButtonLabel();
   }
 
   function hydrateTemplate() {
@@ -692,19 +714,26 @@
     // Settings
     document.getElementById("btn-save-config").addEventListener("click", async () => {
       try {
+        const selected = document.querySelector('input[name="pw-send-behavior"]:checked')?.value || "review";
         const payload = {
           mode: document.getElementById("cfg-mode").value,
           daily_limit: Number(document.getElementById("cfg-daily-limit").value),
           min_delay_seconds: Number(document.getElementById("cfg-min-delay").value),
           max_delay_seconds: Number(document.getElementById("cfg-max-delay").value),
-          confirm_before_send: document.getElementById("cfg-confirm").checked,
-          draft_only: document.getElementById("cfg-draft-only").checked,
+          confirm_before_send: selected === "review",
+          draft_only: selected === "draft",
           headless: document.getElementById("cfg-headless").checked,
         };
         const res = await api("/api/config", { method: "PUT", body: JSON.stringify(payload) });
         state.config = res.config;
         renderStats();
-        toast("Settings saved.", "success");
+        updateRunButtonLabel();
+        const labelMap = {
+          review: "Review and then send",
+          auto: "Full automation (no review)",
+          draft: "Draft only",
+        };
+        toast(`Settings saved (${labelMap[selected]}).`, "success");
       } catch (err) {
         toast(err.message, "error");
       }
