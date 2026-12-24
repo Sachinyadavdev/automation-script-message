@@ -54,6 +54,10 @@ Connected
         self.assertEqual(parsed["birthday"], "12 May")
         self.assertEqual(parsed["connected_on"], "01 Jan 2025")
 
+        # Post engagement counts across newlines MUST NOT be mistaken for a phone number
+        bogus = parse_contact_info_text("Reactions\n901\n31\n30\ncomments")
+        self.assertEqual(bogus["phone"], "")
+
     def test_parse_person_card_and_profile_lines(self):
         card = _parse_person_card(
             ["Status is online", "Status is reachable", "", "View Priya Sharma's profile"],

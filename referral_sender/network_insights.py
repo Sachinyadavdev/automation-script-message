@@ -37,7 +37,8 @@ FOLLOWERS_URLS = [
 ]
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-PHONE_RE = re.compile(r"(?:\+?\d[\d\s\-().]{6,}\d)")
+# Horizontal whitespace only (never match across newlines like "901\n31\n30" post counts!)
+PHONE_RE = re.compile(r"(?:\+?\d[\d \t\-().]{6,}\d)")
 COUNT_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([kKmM])?\+?\s*(followers?|connections?)")
 PLAIN_NUM_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([kKmM])?")
 _ACTION_NOISE = {
@@ -242,7 +243,7 @@ def parse_human_count(text: str) -> int | None:
     return int(round(value))
 
 
-def parse_contact_info_text(raw_text: str) -> dict[str, Any]:
+def parse_contact_info_text(raw_text: str, allow_regex_fallback: bool = True) -> dict[str, Any]:
     """Parse LinkedIn's Contact Info overlay text into structured contact fields."""
     result: dict[str, Any] = {
         "email": "",
@@ -260,8 +261,10 @@ def parse_contact_info_text(raw_text: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     label_map = {
         "email": "email",
+        "email address": "email",
         "phone": "phone",
         "phone number": "phone",
+        "mobile": "phone",
         "website": "website",
         "websites": "website",
         "address": "address",
@@ -287,22 +290,24 @@ def parse_contact_info_text(raw_text: str) -> dict[str, Any]:
                 continue
         i += 1
 
-    # Fallback regex extraction in case LinkedIn changes labels
-    if not result["email"]:
-        m_email = EMAIL_RE.search(raw_text)
-        if m_email:
-            result["email"] = m_email.group(0)
-    if not result["phone"]:
-        for m_phone in PHONE_RE.finditer(raw_text):
-            cand = m_phone.group(0).strip()
-            digits = re.sub(r"\D", "", cand)
-            if 7 <= len(digits) <= 15:
-                result["phone"] = cand
-                break
+    # Fallback regex extraction only when text came from the real Contact Info modal
+    if allow_regex_fallback:
+        if not result["email"]:
+            m_email = EMAIL_RE.search(raw_text)
+            if m_email:
+                result["email"] = m_email.group(0)
+        if not result["phone"]:
+            for m_phone in PHONE_RE.finditer(raw_text):
+                cand = m_phone.group(0).strip()
+                if "\n" in cand or "\r" in cand:
+                    continue
+                digits = re.sub(r"\D", "", cand)
+                if 7 <= len(digits) <= 15:
+                    result["phone"] = cand
+                    break
 
-    # Clean noisy suffixes on phone (e.g. "(Mobile)")
     if result["phone"]:
-        result["phone"] = result["phone"].strip()
+        result["phone"] = " ".join(result["phone"].split())
 
     return result
 
@@ -1109,54 +1114,79 @@ class NetworkInsightsScraper:
             data["location"] = loc_val
             data["company"] = comp
 
-        # 2) Contact Info overlay for email, phone, website, address, birthday, twitter
-        contact_url = profile_url + "overlay/contact-info/"
-        self._page.goto(contact_url, wait_until="domcontentloaded", timeout=45000)
+        # 2) Open the Contact Info overlay (prefer clicking "Contact info" on the loaded profile,
+        #    falling back to direct /overlay/contact-info/ navigation).
+        opened_overlay = False
         try:
-            self._page.locator("div.artdeco-modal, div[role='dialog'], section.pv-contact-info").first.wait_for(
-                state="visible", timeout=5000
-            )
+            ci_link = self._page.locator("main a[href*='overlay/contact-info'], main a:has-text('Contact info'), main button:has-text('Contact info')").first
+            if ci_link.is_visible(timeout=1800):
+                ci_link.click(timeout=3000)
+                opened_overlay = True
         except Exception:
-            pass
-        time.sleep(random.uniform(0.6, 1.2))
-        self._check_auth_gate()
+            opened_overlay = False
 
-        overlay_data = self._page.evaluate(
-            """() => {
-                const candidates = Array.from(document.querySelectorAll("div.artdeco-modal, div[role='dialog'], dialog, section.pv-contact-info"));
-                let root = null;
-                for (const el of candidates) {
-                    const t = (el.innerText || '').trim();
-                    if (t && (t.toLowerCase().includes('contact info') || t.toLowerCase().includes('email') || t.toLowerCase().includes('phone') || t.toLowerCase().includes('connected'))) {
-                        root = el;
-                        break;
+        if not opened_overlay:
+            contact_url = profile_url + "overlay/contact-info/"
+            self._page.goto(contact_url, wait_until="domcontentloaded", timeout=45000)
+
+        # Wait specifically for the Contact Info modal (never match messaging chat overlay bubbles!)
+        overlay_data = None
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            self._check_auth_gate()
+            overlay_data = self._page.evaluate(
+                """() => {
+                    const candidates = Array.from(document.querySelectorAll(
+                        "div.artdeco-modal, div[role='dialog'], dialog, section.pv-contact-info"
+                    ));
+                    for (const el of candidates) {
+                        if (el.closest('.msg-overlay-container') || el.classList.contains('msg-overlay-conversation-bubble')) {
+                            continue;
+                        }
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') continue;
+                        const t = (el.innerText || '').trim();
+                        const low = t.toLowerCase();
+                        if (!t) continue;
+                        // Require Contact Info heading or explicit mailto/tel/profile section inside modal
+                        const hasHeader = low.includes('contact info') || low.includes('pv-contact-info');
+                        const hasFields = low.includes('email') || low.includes('phone') || low.includes('website') || low.includes('birthday') || el.querySelector("a[href^='mailto:'], a[href^='tel:']");
+                        if (!hasHeader && !hasFields) continue;
+                        // Avoid returning an empty skeleton modal while LinkedIn is still loading fields
+                        if (t.length < 30 && !hasFields) continue;
+
+                        const mailto = Array.from(el.querySelectorAll("a[href^='mailto:']"))
+                            .map(a => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())
+                            .filter(Boolean);
+                        const tel = Array.from(el.querySelectorAll("a[href^='tel:']"))
+                            .map(a => (a.getAttribute('href') || '').replace(/^tel:/i, '').trim())
+                            .filter(Boolean);
+                        const extLinks = Array.from(el.querySelectorAll("a[href^='http']"))
+                            .map(a => (a.getAttribute('href') || '').trim())
+                            .filter(h => h && (!h.toLowerCase().includes('linkedin.com/') || h.toLowerCase().includes('linkedin.com/redir/')));
+                        return { found: true, text: t, mailto, tel, extLinks };
                     }
-                }
-                const scope = root || document.body;
-                const mailto = Array.from(scope.querySelectorAll("a[href^='mailto:']")).map(a => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim()).filter(Boolean);
-                const tel = Array.from(scope.querySelectorAll("a[href^='tel:']")).map(a => (a.getAttribute('href') || '').replace(/^tel:/i, '').trim()).filter(Boolean);
-                const extLinks = Array.from(scope.querySelectorAll("a[href^='http']"))
-                    .map(a => (a.getAttribute('href') || '').trim())
-                    .filter(h => h && (!h.toLowerCase().includes('linkedin.com/') || h.toLowerCase().includes('linkedin.com/redir/')));
-                return {
-                    text: root ? (root.innerText || '') : (document.body.innerText || '').slice(0, 4000),
-                    mailto,
-                    tel,
-                    extLinks,
-                };
-            }"""
-        )
-        parsed = parse_contact_info_text((overlay_data or {}).get("text") or "")
-        if not parsed.get("email") and (overlay_data or {}).get("mailto"):
-            parsed["email"] = overlay_data["mailto"][0]
-        if not parsed.get("phone") and (overlay_data or {}).get("tel"):
-            parsed["phone"] = overlay_data["tel"][0]
-        if not parsed.get("website") and (overlay_data or {}).get("extLinks"):
-            unwrapped = [_unwrap_linkedin_redirect(u) for u in overlay_data["extLinks"]]
-            unwrapped = [u for u in unwrapped if u and "linkedin.com/" not in u.lower()]
-            if unwrapped:
-                parsed["website"] = ", ".join(dict.fromkeys(unwrapped[:3]))
-        data.update(parsed)
+                    return { found: false, text: '', mailto: [], tel: [], extLinks: [] };
+                }"""
+            )
+            if overlay_data and overlay_data.get("found"):
+                break
+            time.sleep(0.35)
+
+        if overlay_data and overlay_data.get("found"):
+            parsed = parse_contact_info_text(overlay_data.get("text") or "", allow_regex_fallback=True)
+            if overlay_data.get("mailto"):
+                parsed["email"] = overlay_data["mailto"][0]
+            if overlay_data.get("tel"):
+                parsed["phone"] = overlay_data["tel"][0]
+            if not parsed.get("website") and overlay_data.get("extLinks"):
+                unwrapped = [_unwrap_linkedin_redirect(u) for u in overlay_data["extLinks"]]
+                unwrapped = [u for u in unwrapped if u and "linkedin.com/" not in u.lower()]
+                if unwrapped:
+                    parsed["website"] = ", ".join(dict.fromkeys(unwrapped[:3]))
+            data.update(parsed)
+        else:
+            data["contact_info_error"] = "Contact Info modal did not load."
         return data
 
 
