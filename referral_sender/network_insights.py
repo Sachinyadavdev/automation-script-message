@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import AppConfig
 from .importer import parse_csv_text, parse_xlsx_bytes
@@ -120,17 +121,53 @@ def _extract_headline_from_lines(lines: list[str], full_name: str = "") -> str:
 
 
 def _extract_location_from_lines(lines: list[str]) -> str:
+    """Extract location line near 'Contact info' or follower/connection counts."""
     for idx, raw in enumerate(lines):
         if "contact info" in raw.lower():
-            # Check text before "Contact info" on same line or the previous line
+            # Same line: "Bengaluru, Karnataka, India · Contact info"
             before = re.sub(r"[·•|]?\s*contact info.*$", "", raw, flags=re.IGNORECASE).strip()
             if before and not _is_noise_line(before) and len(before) < 80:
                 return before
-            if idx > 0:
-                prev = lines[idx - 1].strip()
+            # Previous non-noise line
+            for back in range(idx - 1, max(-1, idx - 4), -1):
+                prev = lines[back].strip()
                 if prev and not _is_noise_line(prev) and len(prev) < 80:
                     return prev
+    # Fallback: line containing a comma-separated geographic pattern (e.g. "City, State, India")
+    for raw in lines[:20]:
+        s = raw.strip()
+        if _is_noise_line(s) or len(s) > 70 or len(s) < 5:
+            continue
+        if re.search(r",\s*[A-Za-z][A-Za-z\s]+(?:,\s*[A-Za-z\s]+)?$", s) and not any(
+            tok in s.lower() for tok in ("|", "engineer", "developer", "manager", "founder", "ceo", "director")
+        ):
+            return s
     return ""
+
+
+def _extract_company_from_designation(designation: str) -> str:
+    """Best-effort company extraction from headlines like 'Founder at Acme | ...' or 'SWE @ Google'."""
+    if not designation:
+        return ""
+    segments = re.split(r"\s*(?:\|\||\|)\s*", designation.strip())
+    for seg in segments[:2]:
+        m = re.search(r"(?:\bat\b|@)\s*([A-Za-z0-9][A-Za-z0-9&.,'’\-() ]{1,55})", seg, flags=re.IGNORECASE)
+        if m:
+            comp = re.split(r"\s*[•·,;]\s*", m.group(1))[0].strip(" -|.,")
+            if comp and comp.lower() not in ("scale", "home", "work", "risk", "heart", "large") and len(comp) >= 2:
+                return comp
+    return ""
+
+
+def _unwrap_linkedin_redirect(href: str) -> str:
+    if not href:
+        return ""
+    if "linkedin.com/redir/" in href.lower():
+        qs = parse_qs(urlparse(href).query)
+        target = qs.get("url", [""])[0]
+        if target:
+            return unquote(target).strip()
+    return href.strip()
 
 
 def _parse_person_card(link_texts: list[str], card_text: str) -> dict[str, str]:
@@ -157,7 +194,7 @@ def _parse_person_card(link_texts: list[str], card_text: str) -> dict[str, str]:
         low = line.lower()
         if low.startswith("connected "):
             if not connected_on:
-                connected_on = re.sub(r"^Connected\s+", "", line, flags=re.IGNORECASE).strip()
+                connected_on = re.sub(r"^Connected\s+(?:on\s+)?", "", line, flags=re.IGNORECASE).strip()
             continue
         if _is_noise_line(line):
             continue
@@ -470,7 +507,7 @@ class NetworkInsightsDB:
                     twitter = COALESCE(NULLIF(?, ''), twitter),
                     other_info_json = CASE WHEN ? != '{}' THEN ? ELSE other_info_json END,
                     contact_info_loaded = CASE WHEN ? = 1 THEN 1 ELSE contact_info_loaded END,
-                    contact_info_error = ?,
+                    contact_info_error = CASE WHEN ? = 1 THEN ? ELSE contact_info_error END,
                     last_synced_at = ?
                 WHERE id = ?
                 """,
@@ -490,6 +527,7 @@ class NetworkInsightsDB:
                     str(data.get("twitter") or "").strip(),
                     other_json,
                     other_json,
+                    loaded,
                     loaded,
                     str(data.get("contact_info_error") or "").strip(),
                     now,
@@ -1031,26 +1069,45 @@ class NetworkInsightsScraper:
                 const headline = main.querySelector('div.text-body-medium');
                 const loc = main.querySelector('span.text-body-small.inline.t-black--light.break-words');
                 const companyBtn = main.querySelector("button[aria-label^='Current company:']");
-                const topCard = main.querySelector('section') || main;
-                const topLines = (topCard.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean).slice(0, 25);
+                let domCompany = companyBtn ? (companyBtn.innerText || '').trim() : '';
+
+                // Fallback: look for company link inside top profile area (not inside aside / ads)
+                if (!domCompany) {
+                    const compLinks = Array.from(main.querySelectorAll("a[href*='/company/']"));
+                    for (const a of compLinks) {
+                        if (a.closest('aside')) continue;
+                        const t = (a.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean)[0] || '';
+                        if (t && t.length >= 2 && t.length <= 70 && !/^\\d+$/.test(t) && !t.toLowerCase().includes('followers')) {
+                            domCompany = t;
+                            break;
+                        }
+                    }
+                }
+
+                // Read full top of <main> (not just first <section>, which may miss Contact info in 2026 SDUI)
+                const mainLines = (main.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean).slice(0, 45);
                 return {
                     full_name: (h1 ? h1.innerText : (h2 ? h2.innerText : titleName)).trim() || titleName,
                     designation: headline ? (headline.innerText || '').trim() : '',
                     location: loc ? (loc.innerText || '').trim() : '',
-                    company: companyBtn ? (companyBtn.innerText || '').trim() : '',
-                    topLines,
+                    company: domCompany,
+                    topLines: mainLines,
                 };
             }"""
         )
         if profile_meta:
             name_val = str(profile_meta.get("full_name") or "").strip()
             top_lines = profile_meta.get("topLines") or []
-            data["full_name"] = name_val
-            data["designation"] = str(profile_meta.get("designation") or "").strip() or _extract_headline_from_lines(top_lines, name_val)
-            data["location"] = str(profile_meta.get("location") or "").strip() or _extract_location_from_lines(top_lines)
+            designation_val = str(profile_meta.get("designation") or "").strip() or _extract_headline_from_lines(top_lines, name_val)
+            loc_val = str(profile_meta.get("location") or "").strip() or _extract_location_from_lines(top_lines)
             comp = str(profile_meta.get("company") or "").strip()
-            if comp and len(comp) < 100 and "\n" not in comp:
-                data["company"] = comp
+            if not comp or len(comp) > 80 or "\n" in comp:
+                comp = _extract_company_from_designation(designation_val or person.get("designation", ""))
+
+            data["full_name"] = name_val
+            data["designation"] = designation_val
+            data["location"] = loc_val
+            data["company"] = comp
 
         # 2) Contact Info overlay for email, phone, website, address, birthday, twitter
         contact_url = profile_url + "overlay/contact-info/"
@@ -1080,7 +1137,7 @@ class NetworkInsightsScraper:
                 const tel = Array.from(scope.querySelectorAll("a[href^='tel:']")).map(a => (a.getAttribute('href') || '').replace(/^tel:/i, '').trim()).filter(Boolean);
                 const extLinks = Array.from(scope.querySelectorAll("a[href^='http']"))
                     .map(a => (a.getAttribute('href') || '').trim())
-                    .filter(h => h && !h.toLowerCase().includes('linkedin.com/'));
+                    .filter(h => h && (!h.toLowerCase().includes('linkedin.com/') || h.toLowerCase().includes('linkedin.com/redir/')));
                 return {
                     text: root ? (root.innerText || '') : (document.body.innerText || '').slice(0, 4000),
                     mailto,
@@ -1095,7 +1152,10 @@ class NetworkInsightsScraper:
         if not parsed.get("phone") and (overlay_data or {}).get("tel"):
             parsed["phone"] = overlay_data["tel"][0]
         if not parsed.get("website") and (overlay_data or {}).get("extLinks"):
-            parsed["website"] = ", ".join(overlay_data["extLinks"][:3])
+            unwrapped = [_unwrap_linkedin_redirect(u) for u in overlay_data["extLinks"]]
+            unwrapped = [u for u in unwrapped if u and "linkedin.com/" not in u.lower()]
+            if unwrapped:
+                parsed["website"] = ", ".join(dict.fromkeys(unwrapped[:3]))
         data.update(parsed)
         return data
 

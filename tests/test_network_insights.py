@@ -8,9 +8,11 @@ from urllib.request import Request, urlopen
 from referral_sender.config import AppConfig
 from referral_sender.network_insights import (
     NetworkInsightsDB,
+    _extract_company_from_designation,
     _extract_headline_from_lines,
     _extract_location_from_lines,
     _parse_person_card,
+    _unwrap_linkedin_redirect,
     parse_contact_info_text,
     parse_human_count,
 )
@@ -76,6 +78,13 @@ Connected
         self.assertEqual(
             _extract_location_from_lines(top_lines),
             "Bengaluru, Karnataka, India",
+        )
+        self.assertEqual(_extract_company_from_designation("Founder at Elarix Technology"), "Elarix Technology")
+        self.assertEqual(_extract_company_from_designation("Senior Manager @ Snapdeal | Product"), "Snapdeal")
+        self.assertEqual(_extract_company_from_designation("Head - Demand Generation @Cloudconnect"), "Cloudconnect")
+        self.assertEqual(
+            _unwrap_linkedin_redirect("https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fexample.com"),
+            "https://example.com",
         )
 
     def test_db_isolation_import_filter_and_export(self):
