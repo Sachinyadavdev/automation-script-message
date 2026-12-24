@@ -11,16 +11,18 @@ Safety guarantees:
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from ..config import AppConfig
 from ..database import Database
-from ..safety import check_daily_limit, random_delay_seconds
+from ..safety import check_daily_limit, normalize_linkedin_url, random_delay_seconds
 from ..templating import render_template
 from .base import ConfirmCallback
 from .playwright_sender import (
@@ -33,49 +35,126 @@ from .playwright_sender import (
 )
 
 MAX_CONNECTION_NOTE_LENGTH = 300
+DEFAULT_DISCOVERY_URL = "https://www.linkedin.com/mynetwork/grow/"
+
+NOISE_NAME_RE = re.compile(
+    r"^(connect|follow|following|message|pending|invite|view|mutual|connections?|degree|promoted|show more|linkedin|\d+.*)$",
+    re.IGNORECASE,
+)
+
+
+def validate_discovery_url(raw_url: str) -> str:
+    """Allow only HTTPS LinkedIn pages for profile discovery."""
+    url = (raw_url or "").strip() or DEFAULT_DISCOVERY_URL
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().split(":")[0]
+    if parsed.scheme not in ("http", "https") or (host != "linkedin.com" and not host.endswith(".linkedin.com")):
+        raise ValueError(f"Discovery URL must be a LinkedIn URL (https://www.linkedin.com/...), got '{raw_url}'.")
+    return url
+
+
+def _clean_scraped_name(raw_text: str) -> str:
+    """Extract a clean person name from a LinkedIn link/card text snippet."""
+    for line in (raw_text or "").splitlines():
+        candidate = line.strip()
+        if not candidate or len(candidate) < 2 or len(candidate) > 80:
+            continue
+        # Strip trailing LinkedIn connection badge suffixes like "View Priya Sharma's profile"
+        candidate = re.sub(r"^View\s+(.+?)['’]s\s+profile.*$", r"\1", candidate, flags=re.IGNORECASE).strip()
+        # Strip bullet degree markers (e.g. "Priya Sharma • 2nd")
+        candidate = re.split(r"[•·|]", candidate, maxsplit=1)[0].strip()
+        if not candidate or NOISE_NAME_RE.match(candidate):
+            continue
+        if "connection" in candidate.lower() or "follower" in candidate.lower():
+            continue
+        if re.search(r"[A-Za-z]", candidate):
+            return candidate
+    return ""
 
 CONNECT_BUTTON_SELECTORS = [
-    "main section.artdeco-card button[aria-label^='Invite '][aria-label*='connect']",
-    "main section.artdeco-card button[aria-label*='Connect']",
+    # LinkedIn 2026 SDUI + Classic profile top-card Connect buttons/links (button, a, or [role='button'])
+    "main a[href*='/preload/custom-invite']",
+    "main button[aria-label^='Invite '][aria-label*='connect' i]",
+    "main a[aria-label^='Invite '][aria-label*='connect' i]",
+    "main [role='button'][aria-label^='Invite '][aria-label*='connect' i]",
+    "main section.artdeco-card button[aria-label*='Connect' i]",
+    "main section.artdeco-card a[aria-label*='Connect' i]",
     "main section.artdeco-card button:has-text('Connect')",
+    "main section.artdeco-card a:has-text('Connect')",
     "main section:first-of-type button:has-text('Connect')",
+    "main section:first-of-type a:has-text('Connect')",
+    "main button[aria-label*='Connect' i]",
+    "main a[aria-label*='Connect' i]",
 ]
 
 PENDING_BUTTON_SELECTORS = [
-    "main section.artdeco-card button[aria-label^='Pending']",
+    "main button[aria-label^='Pending' i]",
+    "main a[aria-label^='Pending' i]",
     "main section.artdeco-card button:has-text('Pending')",
+    "main section.artdeco-card a:has-text('Pending')",
     "main section:first-of-type button:has-text('Pending')",
+    "main section:first-of-type a:has-text('Pending')",
 ]
 
 MORE_BUTTON_SELECTORS = [
     "main section.artdeco-card button[aria-label='More actions']",
+    "main section.artdeco-card button[aria-label='More']",
     "main section.artdeco-card button:has-text('More')",
     "main section:first-of-type button[aria-label='More actions']",
+    "main section:first-of-type button[aria-label='More']",
+    "main section:first-of-type button:has-text('More')",
+    "main button[aria-label='More actions']",
+    "main button[aria-label='More']",
+    "main button:has-text('More')",
 ]
 
 DROPDOWN_CONNECT_SELECTORS = [
+    "a[href*='/preload/custom-invite']",
     "div.artdeco-dropdown__content--is-open [role='button']:has-text('Connect')",
+    "div.artdeco-dropdown__content--is-open a:has-text('Connect')",
     "div.artdeco-dropdown__content--is-open li:has-text('Connect')",
+    "div.artdeco-dropdown__content [role='button']:has-text('Connect')",
     "div[role='menu'] [role='menuitem']:has-text('Connect')",
+    "div[role='menu'] a:has-text('Connect')",
     "div[role='menu'] button:has-text('Connect')",
+    "div[role='menu'] [role='button']:has-text('Connect')",
+    "div[data-radix-popper-content-wrapper] :text-is('Connect')",
+    "div[popover='manual'] :text-is('Connect')",
 ]
 
 DROPDOWN_REMOVE_CONN_SELECTORS = [
     "div.artdeco-dropdown__content--is-open :text('Remove connection')",
     "div[role='menu'] :text('Remove connection')",
+    "div[popover='manual'] :text('Remove connection')",
 ]
 
-DIALOG_SELECTOR = "div[role='dialog']"
+INVITE_DIALOG_SELECTORS = [
+    "div[role='dialog']:has-text('Add a note')",
+    "div[role='dialog']:has-text('Send without a note')",
+    "div[role='dialog']:has-text('invitation')",
+    "dialog:has-text('Send without a note')",
+    "dialog:has-text('Add a note')",
+    "div.artdeco-modal:has-text('Send without a note')",
+    "div.artdeco-modal:has-text('Add a note')",
+    "div[data-test-modal]:has-text('Send without a note')",
+    "div.send-invite",
+]
+
 ADD_NOTE_SELECTORS = [
     "button[aria-label='Add a note']",
     "button:has-text('Add a note')",
+    "[role='button']:has-text('Add a note')",
+    "a:has-text('Add a note')",
 ]
 SEND_WITHOUT_NOTE_SELECTORS = [
     "button[aria-label='Send without a note']",
     "button:has-text('Send without a note')",
+    "[role='button']:has-text('Send without a note')",
+    "a:has-text('Send without a note')",
     "button[aria-label='Send now']",
     "button:has-text('Send now')",
-    "button:has-text('Send')",
+    "button[aria-label='Send invitation']",
+    "button:has-text('Send invitation')",
 ]
 NOTE_TEXTAREA_SELECTORS = [
     "textarea[name='message']",
@@ -86,6 +165,7 @@ SEND_INVITE_SELECTORS = [
     "button[aria-label='Send invitation']",
     "button[aria-label='Send now']",
     "button:has-text('Send invitation')",
+    "button:has-text('Send now')",
     "button:has-text('Send')",
 ]
 
@@ -232,7 +312,58 @@ class PlaywrightConnector:
 
     def _is_in_aside(self, loc) -> bool:
         try:
-            return bool(loc.evaluate("el => Boolean(el.closest('aside'))"))
+            return bool(
+                loc.evaluate(
+                    """el => {
+                        if (el.closest('aside')) return true;
+                        let sec = el.closest('section');
+                        if (sec) {
+                            const h = sec.querySelector('h2, h3');
+                            const ht = h ? (h.innerText || '').toLowerCase() : '';
+                            if (ht.includes('more profiles') || ht.includes('people also viewed') || ht.includes('people you may know')) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _find_invite_dialog(self, timeout_ms: int = 6000):
+        """Find the actual visible LinkedIn invitation modal (never grabs a hidden dialog)."""
+        assert self._page is not None
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            for sel in INVITE_DIALOG_SELECTORS:
+                group = self._page.locator(sel)
+                try:
+                    count = min(group.count(), 5)
+                except Exception:
+                    continue
+                for idx in range(count - 1, -1, -1):
+                    loc = group.nth(idx)
+                    try:
+                        if loc.is_visible(timeout=200):
+                            return loc
+                    except Exception:
+                        continue
+            # Fallback: if the buttons are visible directly (e.g. shadow/portal modal without role='dialog')
+            direct_btn = self._find_visible_in(
+                self._page,
+                SEND_WITHOUT_NOTE_SELECTORS + ADD_NOTE_SELECTORS,
+                timeout_ms=250,
+            )
+            if direct_btn is not None:
+                return self._page
+            time.sleep(0.25)
+        return None
+
+    def _is_exact_action_text(self, loc, word: str) -> bool:
+        try:
+            txt = (loc.inner_text(timeout=200) or "").strip().lower()
+            return txt == word or txt.startswith(word + "\n")
         except Exception:
             return False
 
@@ -243,7 +374,7 @@ class PlaywrightConnector:
             for sel in CONNECT_BUTTON_SELECTORS:
                 group = self._page.locator(sel)
                 try:
-                    count = min(group.count(), 4)
+                    count = min(group.count(), 8)
                 except Exception:
                     continue
                 for idx in range(count):
@@ -252,12 +383,40 @@ class PlaywrightConnector:
                         if not loc.is_visible(timeout=150) or self._is_in_aside(loc):
                             continue
                         aria_label = loc.get_attribute("aria-label") or ""
+                        href = loc.get_attribute("href") or ""
                         if aria_label and not _invite_label_matches_contact(aria_label, req):
                             continue
+                        # Avoid clicking unrelated buttons that merely contain the word "Connect"
+                        if not aria_label and "/preload/custom-invite" not in href:
+                            if not self._is_exact_action_text(loc, "connect"):
+                                continue
                         return loc
                     except Exception:
                         continue
             time.sleep(0.25)
+        return None
+
+    def _find_more_button(self, timeout_ms: int = 2500):
+        assert self._page is not None
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            for sel in MORE_BUTTON_SELECTORS:
+                group = self._page.locator(sel)
+                try:
+                    count = min(group.count(), 6)
+                except Exception:
+                    continue
+                for idx in range(count):
+                    loc = group.nth(idx)
+                    try:
+                        if not loc.is_visible(timeout=150) or self._is_in_aside(loc):
+                            continue
+                        aria = (loc.get_attribute("aria-label") or "").strip().lower()
+                        if aria in ("more", "more actions") or self._is_exact_action_text(loc, "more"):
+                            return loc
+                    except Exception:
+                        continue
+            time.sleep(0.2)
         return None
 
     def send_request(self, req: dict[str, Any], note: str = "") -> ConnectResult:
@@ -293,10 +452,10 @@ class PlaywrightConnector:
 
             if connect_btn is None:
                 # Try the "More" dropdown inside the main profile card
-                more_btn = self._find_visible_in(self._page, MORE_BUTTON_SELECTORS, timeout_ms=2500)
-                if more_btn is not None and not self._is_in_aside(more_btn):
+                more_btn = self._find_more_button(timeout_ms=2500)
+                if more_btn is not None:
                     more_btn.click()
-                    time.sleep(0.5)
+                    time.sleep(0.6)
                     # Check if already a 1st-degree connection
                     if self._find_visible_in(self._page, DROPDOWN_REMOVE_CONN_SELECTORS, timeout_ms=600) is not None:
                         self._page.keyboard.press("Escape")
@@ -305,13 +464,17 @@ class PlaywrightConnector:
                             details="Already a 1st-degree connection on LinkedIn.",
                             detected_name=detected_name,
                         )
-                    connect_btn = self._find_visible_in(self._page, DROPDOWN_CONNECT_SELECTORS, timeout_ms=2000)
+                    connect_btn = self._find_visible_in(self._page, DROPDOWN_CONNECT_SELECTORS, timeout_ms=2500)
                     via_more = connect_btn is not None
 
             if connect_btn is None:
+                shot = self._capture_debug_screenshot(f"connect_missing_{detected_name or 'profile'}")
                 return ConnectResult(
                     status="skipped",
-                    details="No Connect button found (may already be connected or profile restricts invites).",
+                    details=(
+                        "No Connect button found (may already be connected or profile restricts invites). "
+                        f"Screenshot: {shot or 'unavailable'}"
+                    ),
                     detected_name=detected_name,
                 )
 
@@ -336,15 +499,10 @@ class PlaywrightConnector:
             connect_btn.click()
             time.sleep(random.uniform(0.8, 1.5))
 
-            # Handle the "Add a note to your invitation?" dialog if it appears
-            dialog = self._page.locator(DIALOG_SELECTOR).first
-            dialog_visible = False
-            try:
-                dialog_visible = dialog.is_visible(timeout=2500)
-            except Exception:
-                dialog_visible = False
+            # Handle the "Add a note to your invitation?" dialog (scans ALL matching visible dialogs, never blind .first)
+            dialog = self._find_invite_dialog(timeout_ms=6500)
 
-            if not dialog_visible:
+            if dialog is None:
                 # Some profiles send immediately or transition to Pending without a modal
                 if self._find_visible_in(self._page, PENDING_BUTTON_SELECTORS, timeout_ms=2000) is not None:
                     return ConnectResult(
@@ -361,7 +519,7 @@ class PlaywrightConnector:
 
             # Check if LinkedIn asks for email verification (rare anti-spam prompt)
             try:
-                if dialog.locator("input#email, input[name='email']").count() > 0:
+                if dialog is not self._page and dialog.locator("input#email, input[name='email']").count() > 0:
                     self._page.keyboard.press("Escape")
                     return ConnectResult(
                         status="skipped",
@@ -373,17 +531,17 @@ class PlaywrightConnector:
 
             used_note = ""
             if self.send_note and note:
-                add_note_btn = self._find_visible_in(dialog, ADD_NOTE_SELECTORS, timeout_ms=2500)
+                add_note_btn = self._find_visible_in(dialog, ADD_NOTE_SELECTORS, timeout_ms=3000)
                 if add_note_btn is not None and not add_note_btn.is_disabled():
                     add_note_btn.click()
                     time.sleep(0.5)
-                    textarea = self._find_visible_in(dialog, NOTE_TEXTAREA_SELECTORS, timeout_ms=2500)
+                    textarea = self._find_visible_in(dialog, NOTE_TEXTAREA_SELECTORS, timeout_ms=3000)
                     if textarea is not None:
                         trimmed = note[:MAX_CONNECTION_NOTE_LENGTH]
                         textarea.fill(trimmed)
                         used_note = trimmed
                         time.sleep(0.4)
-                        send_btn = self._find_visible_in(dialog, SEND_INVITE_SELECTORS, timeout_ms=2500)
+                        send_btn = self._find_visible_in(dialog, SEND_INVITE_SELECTORS, timeout_ms=3000)
                         if send_btn is None or send_btn.is_disabled():
                             self._page.keyboard.press("Escape")
                             return ConnectResult(
@@ -400,7 +558,7 @@ class PlaywrightConnector:
                         )
 
             # Send without note (either send_note=False, or free-tier note option unavailable)
-            send_no_note = self._find_visible_in(dialog, SEND_WITHOUT_NOTE_SELECTORS, timeout_ms=3000)
+            send_no_note = self._find_visible_in(dialog, SEND_WITHOUT_NOTE_SELECTORS, timeout_ms=4000)
             if send_no_note is None or send_no_note.is_disabled():
                 shot = self._capture_debug_screenshot(f"connect_no_send_{detected_name or 'profile'}")
                 self._page.keyboard.press("Escape")
@@ -426,6 +584,125 @@ class PlaywrightConnector:
                 details=f"{type(exc).__name__}: {exc}. Screenshot: {shot or 'unavailable'}",
                 detected_name=detected_name,
             )
+
+    def scrape_profiles(
+        self,
+        source_url: str,
+        max_profiles: int = 25,
+        max_scrolls: int = 10,
+        stop_event: threading.Event | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[dict[str, str]]:
+        """Auto-scroll a LinkedIn page and extract unique /in/<slug> profiles."""
+        if self._page is None:
+            raise RuntimeError("PlaywrightConnector.start() must be called before scrape_profiles().")
+
+        target_url = validate_discovery_url(source_url)
+        max_profiles = max(1, min(200, int(max_profiles)))
+        max_scrolls = max(1, min(50, int(max_scrolls)))
+
+        self._page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(random.uniform(2.0, 3.2))
+        self._check_auth_gate()
+
+        discovered: dict[str, dict[str, str]] = {}
+        stale_rounds = 0
+
+        for scroll_idx in range(1, max_scrolls + 1):
+            if stop_event is not None and stop_event.is_set():
+                break
+
+            before = len(discovered)
+            raw_items = self._page.evaluate(
+                """() => {
+                    const root = document.querySelector('main') || document.body;
+                    const links = root.querySelectorAll("a[href*='/in/']");
+                    const out = [];
+                    for (const a of links) {
+                        if (a.closest('nav') || a.closest('header') || a.closest('footer')) continue;
+                        const href = a.getAttribute('href') || '';
+                        const card = a.closest('li, div.entity-result, div.discover-entity-type-card, section') || a.parentElement;
+                        const text = (a.innerText || '').trim();
+                        const aria = (a.getAttribute('aria-label') || '').trim();
+                        const cardText = card ? (card.innerText || '').slice(0, 260) : '';
+                        out.push({ href, text, aria, cardText });
+                    }
+                    return out;
+                }"""
+            )
+
+            for item in raw_items or []:
+                href = str(item.get("href") or "")
+                if not href:
+                    continue
+                if href.startswith("/"):
+                    href = f"https://www.linkedin.com{href}"
+                try:
+                    norm_url = normalize_linkedin_url(href)
+                except ValueError:
+                    continue
+                if "/in/" not in norm_url:
+                    continue
+                if norm_url in discovered:
+                    continue
+
+                full_name = (
+                    _clean_scraped_name(str(item.get("text") or ""))
+                    or _clean_scraped_name(str(item.get("aria") or ""))
+                    or _clean_scraped_name(str(item.get("cardText") or ""))
+                )
+                first_name = full_name.split()[0] if full_name else ""
+                last_name = " ".join(full_name.split()[1:]) if full_name and len(full_name.split()) > 1 else ""
+
+                discovered[norm_url] = {
+                    "profile_url": norm_url,
+                    "full_name": full_name,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                }
+                if len(discovered) >= max_profiles:
+                    break
+
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "type": "scrape_progress",
+                        "scroll": scroll_idx,
+                        "max_scrolls": max_scrolls,
+                        "found": len(discovered),
+                    }
+                )
+
+            if len(discovered) >= max_profiles:
+                break
+
+            if len(discovered) == before:
+                stale_rounds += 1
+                if stale_rounds >= 3:
+                    break
+            else:
+                stale_rounds = 0
+
+            # Scroll smoothly and click "Show more results" if LinkedIn displays one
+            self._page.evaluate("window.scrollBy(0, Math.round(window.innerHeight * 0.9))")
+            time.sleep(random.uniform(1.4, 2.5))
+            show_more = self._find_visible_in(
+                self._page,
+                [
+                    "button:has-text('Show more results')",
+                    "button:has-text('Load more')",
+                    "button:has-text('See more')",
+                ],
+                timeout_ms=600,
+            )
+            if show_more is not None and not self._is_in_aside(show_more):
+                try:
+                    show_more.click(timeout=2000)
+                    time.sleep(random.uniform(1.2, 2.0))
+                except Exception:
+                    pass
+
+        return list(discovered.values())
 
 
 @dataclass
@@ -591,4 +868,148 @@ class ConnectionRequestRunner:
             self.connector.close()
 
         self._emit({"type": "done", "summary": summary.to_dict()})
+        return summary
+
+
+class DiscoveryRunner:
+    """Auto-scrolls a LinkedIn page, stores new profiles, and optionally sends connection requests."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: AppConfig,
+        connector: PlaywrightConnector | None = None,
+        confirm_callback: ConfirmCallback | None = None,
+        event_callback: Callable[[dict[str, Any]], None] | None = None,
+        stop_event: threading.Event | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.db = db
+        self.config = config
+        self.connector = connector or PlaywrightConnector(
+            profile_dir=config.resolve_path(config.profile_dir),
+            screenshots_dir=config.resolve_path(config.screenshots_dir),
+            headless=config.headless,
+            confirm_before_send=config.confirm_before_send,
+            send_note=config.connection_send_note,
+            confirm_callback=confirm_callback,
+        )
+        self.confirm_callback = confirm_callback
+        self.event_callback = event_callback
+        self.stop_event = stop_event or threading.Event()
+        self.sleep_fn = sleep_fn
+
+    def _emit(self, payload: dict[str, Any]) -> None:
+        if self.event_callback is not None:
+            self.event_callback(payload)
+
+    def run(
+        self,
+        source_url: str = DEFAULT_DISCOVERY_URL,
+        max_profiles: int = 25,
+        max_scrolls: int = 10,
+        send_after_scrape: bool = False,
+    ) -> dict[str, Any]:
+        target_url = validate_discovery_url(source_url)
+        summary: dict[str, Any] = {
+            "source_url": target_url,
+            "discovered": 0,
+            "inserted": 0,
+            "updated": 0,
+            "already_connected_local": 0,
+            "already_queued": 0,
+            "sent": 0,
+            "already_connected": 0,
+            "already_pending": 0,
+            "skipped": 0,
+            "failed": 0,
+            "stopped_reason": "",
+        }
+        new_req_ids: list[int] = []
+
+        self._emit({"type": "start", "mode": "discover", "total": max_profiles})
+        try:
+            self.connector.start()
+        except Exception as exc:
+            summary["stopped_reason"] = str(exc)
+            self.db.log_event(mode="discover", status="failed", details=f"Startup failed: {exc}")
+            self._emit({"type": "error", "message": str(exc)})
+            self._emit({"type": "done", "summary": summary})
+            return summary
+
+        try:
+            profiles = self.connector.scrape_profiles(
+                target_url,
+                max_profiles=max_profiles,
+                max_scrolls=max_scrolls,
+                stop_event=self.stop_event,
+                on_progress=lambda ev: self._emit(
+                    {
+                        "type": "contact_result",
+                        "name": f"Scroll {ev['scroll']}/{ev['max_scrolls']}",
+                        "status": "discovered",
+                        "details": f"Found {ev['found']} profile(s) so far…",
+                    }
+                ),
+            )
+            summary["discovered"] = len(profiles)
+
+            for prof in profiles:
+                url = prof["profile_url"]
+                # Skip people who are already in your imported 1st-degree Connections.csv
+                if self.db.has_contact_url(url):
+                    summary["already_connected_local"] += 1
+                    continue
+                outcome, rid = self.db.upsert_connection_request(prof, overwrite_sent=False)
+                if outcome == "inserted":
+                    summary["inserted"] += 1
+                    new_req_ids.append(rid)
+                elif outcome == "updated":
+                    summary["updated"] += 1
+                    new_req_ids.append(rid)
+                else:
+                    summary["already_queued"] += 1
+
+            self.db.log_event(
+                mode="discover",
+                status="ok",
+                details=(
+                    f"Scraped {summary['discovered']} profile(s) from {target_url}: "
+                    f"{summary['inserted']} new, {summary['already_connected_local']} already connected, "
+                    f"{summary['already_queued']} already tracked."
+                ),
+            )
+        except Exception as exc:
+            summary["stopped_reason"] = str(exc)
+            self.db.log_event(mode="discover", status="failed", details=str(exc))
+            self._emit({"type": "error", "message": str(exc)})
+            self._emit({"type": "done", "summary": summary})
+            return summary
+        finally:
+            self.connector.close()
+
+        # Optionally send connection requests immediately after discovery finishes
+        if send_after_scrape and new_req_ids and not self.stop_event.is_set():
+            def _forward_event(ev: dict[str, Any]) -> None:
+                if ev.get("type") != "done":
+                    self._emit(ev)
+
+            conn_runner = ConnectionRequestRunner(
+                db=self.db,
+                config=self.config,
+                confirm_callback=self.confirm_callback,
+                event_callback=_forward_event,
+                stop_event=self.stop_event,
+                sleep_fn=self.sleep_fn,
+            )
+            conn_summary = conn_runner.run(req_ids=new_req_ids)
+            summary["sent"] = conn_summary.sent
+            summary["already_connected"] = conn_summary.already_connected
+            summary["already_pending"] = conn_summary.already_pending
+            summary["skipped"] = conn_summary.skipped
+            summary["failed"] = conn_summary.failed
+            if conn_summary.stopped_reason:
+                summary["stopped_reason"] = conn_summary.stopped_reason
+
+        self._emit({"type": "done", "summary": summary})
         return summary

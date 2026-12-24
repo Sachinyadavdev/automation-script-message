@@ -22,7 +22,7 @@ from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_t
 from .runner import OutreachRunner
 from .safety import normalize_linkedin_url
 from .senders.assisted import copy_to_clipboard
-from .senders.playwright_connector import ConnectionRequestRunner
+from .senders.playwright_connector import ConnectionRequestRunner, DEFAULT_DISCOVERY_URL, DiscoveryRunner
 from .senders.playwright_sender import is_playwright_available, open_login_session
 from .templating import extract_placeholders, has_unresolved_placeholders, resolve_message_for_contact
 
@@ -183,6 +183,53 @@ class RunController:
                     stop_event=self._stop_event,
                 )
                 runner.run(req_ids=req_ids, limit=limit)
+            except Exception as exc:
+                self._on_event({"type": "error", "message": str(exc)})
+            finally:
+                with self._lock:
+                    self.running = False
+                    self.pending_confirmation = None
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+        return self.status()
+
+    def start_discovery_run(
+        self,
+        source_url: str | None = None,
+        max_profiles: int = 25,
+        max_scrolls: int = 10,
+        send_after_scrape: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self.running:
+                raise RuntimeError("A batch run is already in progress.")
+            run_config = AppConfig(**self.config.to_dict())
+            self._stop_event.clear()
+            self.running = True
+            self.mode = "discover"
+            self.total = int(max_profiles)
+            self.processed = 0
+            self.events = []
+            self.summary = None
+            self.pending_confirmation = None
+            self.last_error = ""
+
+        def _worker() -> None:
+            try:
+                runner = DiscoveryRunner(
+                    db=self.db,
+                    config=run_config,
+                    confirm_callback=self._confirm_callback,
+                    event_callback=self._on_event,
+                    stop_event=self._stop_event,
+                )
+                runner.run(
+                    source_url=source_url or DEFAULT_DISCOVERY_URL,
+                    max_profiles=int(max_profiles),
+                    max_scrolls=int(max_scrolls),
+                    send_after_scrape=bool(send_after_scrape),
+                )
             except Exception as exc:
                 self._on_event({"type": "error", "message": str(exc)})
             finally:
@@ -757,6 +804,17 @@ def _make_handler(ctx: AppContext):
                     status = ctx.runner.start_connection_run(
                         req_ids=body.get("req_ids"),
                         limit=body.get("limit"),
+                    )
+                    self._send_json(status)
+                    return
+
+                if path == "/api/connections/discover":
+                    body = self._read_json()
+                    status = ctx.runner.start_discovery_run(
+                        source_url=body.get("source_url"),
+                        max_profiles=int(body.get("max_profiles", 25)),
+                        max_scrolls=int(body.get("max_scrolls", 10)),
+                        send_after_scrape=bool(body.get("send_after_scrape", False)),
                     )
                     self._send_json(status)
                     return

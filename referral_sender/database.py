@@ -277,6 +277,10 @@ class Database:
         row = self._conn.execute("SELECT * FROM contacts WHERE id = ?", (contact_id,)).fetchone()
         return self._row_to_dict(row)
 
+    def has_contact_url(self, profile_url: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM contacts WHERE profile_url = ? LIMIT 1", (profile_url,)).fetchone()
+        return row is not None
+
     def update_contact(self, contact_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {
             "first_name",

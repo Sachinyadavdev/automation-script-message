@@ -11,8 +11,11 @@ from referral_sender.senders.playwright_connector import (
     MAX_CONNECTION_NOTE_LENGTH,
     ConnectResult,
     ConnectionRequestRunner,
+    DiscoveryRunner,
+    _clean_scraped_name,
     _invite_label_matches_contact,
     format_connection_note,
+    validate_discovery_url,
 )
 from referral_sender.web import create_server
 
@@ -85,6 +88,59 @@ class TestConnectionRequests(unittest.TestCase):
         self.db.record_connection_outcome(rid, status="already_connected", details="1st degree")
         outcome, _ = self.db.upsert_connection_request({"profile_url": "https://www.linkedin.com/in/alice-example/"})
         self.assertEqual(outcome, "skipped_sent")
+
+    def test_discovery_url_validation_and_name_cleaning(self):
+        self.assertEqual(
+            validate_discovery_url("https://www.linkedin.com/mynetwork/grow/"),
+            "https://www.linkedin.com/mynetwork/grow/",
+        )
+        with self.assertRaises(ValueError):
+            validate_discovery_url("https://example.com/search")
+
+        self.assertEqual(_clean_scraped_name("View Priya Sharma's profile"), "Priya Sharma")
+        self.assertEqual(_clean_scraped_name("Arjun Mehta • 2nd\nBackend Engineer"), "Arjun Mehta")
+        self.assertEqual(_clean_scraped_name("Connect"), "")
+        self.assertEqual(_clean_scraped_name("500+ connections"), "")
+
+    def test_discovery_runner_skips_existing_contacts(self):
+        self.db.upsert_contact({
+            "profile_url": "https://www.linkedin.com/in/already-friend/",
+            "first_name": "Already",
+            "last_name": "Friend",
+        })
+
+        class FakeScraper:
+            def start(self):
+                pass
+
+            def scrape_profiles(self, *args, **kwargs):
+                return [
+                    {
+                        "profile_url": "https://www.linkedin.com/in/already-friend/",
+                        "full_name": "Already Friend",
+                        "first_name": "Already",
+                        "last_name": "Friend",
+                    },
+                    {
+                        "profile_url": "https://www.linkedin.com/in/new-lead/",
+                        "full_name": "New Lead",
+                        "first_name": "New",
+                        "last_name": "Lead",
+                    },
+                ]
+
+            def close(self):
+                pass
+
+        cfg = AppConfig(db_path=str(self.db.db_path))
+        summary = DiscoveryRunner(self.db, cfg, connector=FakeScraper()).run(
+            source_url="https://www.linkedin.com/mynetwork/grow/",
+            send_after_scrape=False,
+        )
+        self.assertEqual(summary["discovered"], 2)
+        self.assertEqual(summary["already_connected_local"], 1)
+        self.assertEqual(summary["inserted"], 1)
+        self.assertEqual(self.db.count_connection_requests(), 1)
 
 
 class TestConnectionRequestsAPI(unittest.TestCase):

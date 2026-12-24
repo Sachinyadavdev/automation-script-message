@@ -506,6 +506,13 @@
                 (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
               s.failed > 0 ? "info" : "success"
             );
+          } else if (run.mode === "discover") {
+            toast(
+              `Scraped ${s.discovered ?? 0} profile(s): ${s.inserted ?? 0} new, ${s.already_connected_local ?? 0} already connected, ${s.already_queued ?? 0} already tracked` +
+                (s.sent ? `, sent=${s.sent}` : "") +
+                (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
+              s.failed > 0 ? "info" : "success"
+            );
           } else {
             toast(
               `Finished (${s.mode}): sent=${s.sent}, drafted=${s.drafted}, previewed=${s.previewed}, skipped=${s.skipped}, failed=${s.failed}` +
@@ -538,7 +545,7 @@
         const run = await api("/api/run/status");
         updateRunBanner(run);
         if (run.running) {
-          if (run.mode === "connect") await loadConnectionRequests();
+          if (run.mode === "connect" || run.mode === "discover") await loadConnectionRequests();
           else await loadContactsOnly();
         }
       } catch (_) {
@@ -903,6 +910,32 @@
       }
     });
 
+    document.getElementById("btn-discover-conn").addEventListener("click", () => openModal("modal-discover"));
+    document.querySelectorAll("[data-discover-url]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        document.getElementById("disc-url").value = chip.dataset.discoverUrl;
+      });
+    });
+    document.getElementById("form-discover").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const status = await api("/api/connections/discover", {
+          method: "POST",
+          body: JSON.stringify({
+            source_url: document.getElementById("disc-url").value,
+            max_profiles: Number(document.getElementById("disc-max-profiles").value),
+            max_scrolls: Number(document.getElementById("disc-max-scrolls").value),
+            send_after_scrape: document.getElementById("disc-send-after").checked,
+          }),
+        });
+        closeModal("modal-discover");
+        updateRunBanner(status);
+        toast("Started auto-scrolling LinkedIn for new profiles…", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     document.getElementById("btn-add-conn").addEventListener("click", () => openModal("modal-add-conn"));
     document.getElementById("form-add-conn").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -958,6 +991,15 @@
         body: JSON.stringify({ from_status: "failed" }),
       });
       toast(`Reset ${res.reset} failed request(s) to pending.`, "info");
+      await loadConnectionRequests();
+    });
+
+    document.getElementById("btn-conn-reset-skipped").addEventListener("click", async () => {
+      const res = await api("/api/connections/reset", {
+        method: "POST",
+        body: JSON.stringify({ from_status: "skipped" }),
+      });
+      toast(`Reset ${res.reset} skipped request(s) to pending.`, "info");
       await loadConnectionRequests();
     });
 

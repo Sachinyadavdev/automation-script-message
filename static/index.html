@@ -163,12 +163,14 @@
             <option value="skipped">Skipped</option>
             <option value="failed">Failed</option>
           </select>
+          <button id="btn-discover-conn" class="btn btn-secondary">Auto-Scroll &amp; Scrape</button>
           <button id="btn-add-conn" class="btn btn-secondary">+ Add Profile URL(s)</button>
           <label class="btn btn-secondary file-btn">
             Import CSV / XLSX
             <input id="file-conn-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
           </label>
           <button id="btn-conn-reset-failed" class="btn btn-secondary">Reset Failed</button>
+          <button id="btn-conn-reset-skipped" class="btn btn-secondary">Reset Skipped</button>
           <a href="/api/connections/export" class="btn btn-secondary">Export Log CSV</a>
         </div>
         <div class="toolbar-right">
@@ -456,6 +458,49 @@
         <div class="modal-footer span-2">
           <button type="button" class="btn btn-secondary" data-close="modal-add">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Connection</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Auto-Scroll & Discover New Profiles -->
+  <div id="modal-discover" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Auto-Scroll &amp; Scrape New Profiles</h3>
+          <p class="muted">Scrolls a LinkedIn page in your logged-in session, skips already-connected profiles, and queues new targets.</p>
+        </div>
+        <button class="icon-btn" data-close="modal-discover" aria-label="Close">×</button>
+      </div>
+      <form id="form-discover">
+        <div class="chip-row" style="margin-bottom:10px;">
+          <span class="chip-hint">Presets:</span>
+          <button type="button" class="chip" data-discover-url="https://www.linkedin.com/mynetwork/grow/">My Network</button>
+          <button type="button" class="chip" data-discover-url="https://www.linkedin.com/search/results/people/?keywords=technical%20recruiter">Recruiters</button>
+          <button type="button" class="chip" data-discover-url="https://www.linkedin.com/search/results/people/?keywords=engineering%20manager%20hiring">Hiring Managers</button>
+        </div>
+        <div class="field">
+          <label for="disc-url">LinkedIn Page URL (My Network, People Search, or Company People page)</label>
+          <input id="disc-url" class="input" type="url" required value="https://www.linkedin.com/mynetwork/grow/" />
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="disc-max-profiles">Max Profiles to Collect</label>
+            <input id="disc-max-profiles" class="input" type="number" min="1" max="200" value="25" />
+          </div>
+          <div class="field">
+            <label for="disc-max-scrolls">Max Scroll Rounds</label>
+            <input id="disc-max-scrolls" class="input" type="number" min="1" max="50" value="10" />
+          </div>
+        </div>
+        <label class="toggle-item" style="margin-top:4px;">
+          <input id="disc-send-after" type="checkbox" />
+          <span><strong>Also send connection requests right after scraping</strong> <span class="muted">(uses your Review / Auto setting, note setting, daily limit, and delays)</span></span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="modal-discover">Cancel</button>
+          <button type="submit" class="btn btn-primary">Start Auto-Scroll</button>
         </div>
       </form>
     </div>
