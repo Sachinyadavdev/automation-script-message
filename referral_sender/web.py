@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
+from .network_insights import NetworkInsightsController, NetworkInsightsDB
 from .runner import OutreachRunner
 from .safety import normalize_linkedin_url
 from .senders.assisted import copy_to_clipboard
@@ -34,6 +35,8 @@ CONTACT_ID_RE = re.compile(r"^/api/contacts/(\d+)$")
 CONTACT_ACTION_RE = re.compile(r"^/api/contacts/(\d+)/(preview|copy|open)$")
 CONNECTION_ID_RE = re.compile(r"^/api/connections/(\d+)$")
 CONNECTION_QUEUE_REF_RE = re.compile(r"^/api/connections/(\d+)/queue-referral$")
+INSIGHTS_PERSON_ID_RE = re.compile(r"^/api/insights/people/(\d+)$")
+INSIGHTS_FETCH_ONE_RE = re.compile(r"^/api/insights/people/(\d+)/fetch$")
 
 
 class RunController:
@@ -289,6 +292,13 @@ class AppContext:
         self.config = config
         self.config_path = config_path
         self.runner = RunController(db, config)
+        insights_path = config.resolve_path(config.db_path).parent / "network_insights.db"
+        self.insights_db = NetworkInsightsDB(insights_path)
+        self.insights = NetworkInsightsController(
+            self.insights_db,
+            config,
+            is_other_runner_busy=lambda: self.runner.running,
+        )
         self._ensure_default_template()
 
     def _ensure_default_template(self) -> None:
@@ -522,6 +532,52 @@ def _make_handler(ctx: AppContext):
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/csv; charset=utf-8")
                     self.send_header("Content-Disposition", 'attachment; filename="connection_requests_log.csv"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                if path == "/api/insights/state":
+                    self._send_json(
+                        {
+                            "stats": ctx.insights_db.get_stats(),
+                            "job": ctx.insights.status(),
+                        }
+                    )
+                    return
+
+                if path == "/api/insights/people":
+                    relation = query.get("relation", ["all"])[0]
+                    search = query.get("search", [""])[0]
+                    has_email = query.get("has_email", ["0"])[0] == "1"
+                    has_phone = query.get("has_phone", ["0"])[0] == "1"
+                    page = max(1, int(query.get("page", ["1"])[0]))
+                    page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
+                    offset = (page - 1) * page_size
+                    total = ctx.insights_db.count_people(relation, search, has_email, has_phone)
+                    total_pages = max(1, (total + page_size - 1) // page_size)
+                    if page > total_pages:
+                        page = total_pages
+                        offset = (page - 1) * page_size
+                    people = ctx.insights_db.list_people(relation, search, has_email, has_phone, page_size, offset)
+                    self._send_json(
+                        {
+                            "people": people,
+                            "stats": ctx.insights_db.get_stats(),
+                            "total": total,
+                            "page": page,
+                            "page_size": page_size,
+                            "total_pages": total_pages,
+                        }
+                    )
+                    return
+
+                if path == "/api/insights/export":
+                    relation = query.get("relation", ["all"])[0]
+                    data = ctx.insights_db.export_csv_bytes(relation=relation)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="network_{relation}_contacts.csv"')
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -850,6 +906,71 @@ def _make_handler(ctx: AppContext):
                     self._send_json(status)
                     return
 
+                if path == "/api/insights/sync-stats":
+                    self._send_json(ctx.insights.start_sync_stats())
+                    return
+
+                if path == "/api/insights/load-connections":
+                    body = self._read_json()
+                    status = ctx.insights.start_load_list(
+                        "connection",
+                        max_items=int(body.get("max_items", 500)),
+                        max_scrolls=int(body.get("max_scrolls", 40)),
+                    )
+                    self._send_json(status)
+                    return
+
+                if path == "/api/insights/load-followers":
+                    body = self._read_json()
+                    status = ctx.insights.start_load_list(
+                        "follower",
+                        max_items=int(body.get("max_items", 500)),
+                        max_scrolls=int(body.get("max_scrolls", 40)),
+                    )
+                    self._send_json(status)
+                    return
+
+                fetch_one_match = INSIGHTS_FETCH_ONE_RE.match(path)
+                if fetch_one_match:
+                    pid = int(fetch_one_match.group(1))
+                    person = ctx.insights.fetch_single_person(pid)
+                    self._send_json({"person": person, "stats": ctx.insights_db.get_stats()})
+                    return
+
+                if path == "/api/insights/enrich-contacts":
+                    body = self._read_json()
+                    status = ctx.insights.start_enrich_contacts(
+                        relation=str(body.get("relation", "connection")),
+                        limit=int(body.get("limit", 25)),
+                    )
+                    self._send_json(status)
+                    return
+
+                if path == "/api/insights/import":
+                    body = self._read_json()
+                    filename = str(body.get("filename") or "connections.csv")
+                    relation_type = str(body.get("relation_type") or "connection")
+                    if body.get("content_b64"):
+                        raw = base64.b64decode(body["content_b64"])
+                    elif body.get("content_text") is not None:
+                        raw = str(body["content_text"]).encode("utf-8")
+                    else:
+                        raise ValueError("Provide either 'content_b64' or 'content_text'.")
+                    summary = ctx.insights_db.import_bytes(filename, raw, relation_type=relation_type)
+                    self._send_json({"summary": summary, "stats": ctx.insights_db.get_stats()})
+                    return
+
+                if path == "/api/insights/stop":
+                    ctx.insights.stop()
+                    self._send_json({"stopping": True})
+                    return
+
+                if path == "/api/insights/clear":
+                    body = self._read_json()
+                    deleted = ctx.insights_db.clear_all(relation=str(body.get("relation", "all")))
+                    self._send_json({"deleted": deleted, "stats": ctx.insights_db.get_stats()})
+                    return
+
                 if path == "/api/run/start":
                     body = self._read_json()
                     status = ctx.runner.start_run(
@@ -913,6 +1034,7 @@ def _make_handler(ctx: AppContext):
                     updated = AppConfig(**merged)
                     ctx.config = updated
                     ctx.runner.config = updated
+                    ctx.insights.config = updated
                     save_config(updated, ctx.config_path)
                     self._send_json({"config": updated.to_dict()})
                     return
@@ -950,6 +1072,16 @@ def _make_handler(ctx: AppContext):
                     self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
                 except Exception as exc:
                     self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            ins_match = INSIGHTS_PERSON_ID_RE.match(parsed.path)
+            if ins_match:
+                pid = int(ins_match.group(1))
+                deleted = ctx.insights_db.delete_person(pid)
+                if not deleted:
+                    self._send_error_json("Record not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "stats": ctx.insights_db.get_stats()})
                 return
 
             match = CONTACT_ID_RE.match(parsed.path)
@@ -992,6 +1124,16 @@ def _make_handler(ctx: AppContext):
                 self._send_json({"deleted": True, "stats": ctx.db.get_connection_stats()})
                 return
 
+            ins_match = INSIGHTS_PERSON_ID_RE.match(parsed.path)
+            if ins_match:
+                pid = int(ins_match.group(1))
+                deleted = ctx.insights_db.delete_person(pid)
+                if not deleted:
+                    self._send_error_json("Record not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "stats": ctx.insights_db.get_stats()})
+                return
+
             match = CONTACT_ID_RE.match(parsed.path)
             if not match:
                 self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
@@ -1030,5 +1172,7 @@ def run_web_app(
         print("\nShutting down...")
     finally:
         ctx.runner.stop_run()
+        ctx.insights.stop()
         server.server_close()
         ctx.db.close()
+        ctx.insights_db.close()

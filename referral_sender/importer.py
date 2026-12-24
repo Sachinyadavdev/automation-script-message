@@ -108,6 +108,10 @@ def _decode_bytes(raw: bytes) -> str:
 def _strip_linkedin_notes_preamble(text: str) -> str:
     """LinkedIn's official Connections.csv begins with a 'Notes:' section before headers."""
     lines = text.splitlines()
+    saw_notes = any(line.strip().lower().startswith("notes:") for line in lines[:5])
+    if not saw_notes:
+        return text
+
     for idx, line in enumerate(lines[:15]):
         stripped = line.strip()
         if not stripped:
@@ -115,7 +119,7 @@ def _strip_linkedin_notes_preamble(text: str) -> str:
         lower = stripped.lower()
         if lower.startswith("notes:"):
             continue
-        if ("first name" in lower and "url" in lower) or ("profile_url" in lower) or ("linkedin" in lower and "," in stripped):
+        if ("first name" in lower and "url" in lower) or ("profile_url" in lower) or ("full name" in lower and "url" in lower):
             return "\n".join(lines[idx:])
     return text
 

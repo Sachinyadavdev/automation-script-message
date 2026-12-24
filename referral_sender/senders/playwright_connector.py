@@ -303,11 +303,11 @@ class PlaywrightConnector:
             for sel in selectors:
                 loc = root.locator(sel).first
                 try:
-                    if loc.is_visible(timeout=200):
+                    if loc.is_visible(timeout=80):
                         return loc
                 except Exception:
                     continue
-            time.sleep(0.2)
+            time.sleep(0.1)
         return None
 
     def _is_in_aside(self, loc) -> bool:
@@ -428,7 +428,12 @@ class PlaywrightConnector:
 
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            time.sleep(random.uniform(1.8, 3.0))
+            # Wait only until the profile heading renders instead of a long fixed sleep
+            try:
+                self._page.locator("main h1").first.wait_for(state="visible", timeout=7000)
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.35, 0.7))
             self._check_auth_gate()
 
             page_name = self._read_profile_name()
@@ -437,8 +442,8 @@ class PlaywrightConnector:
                 if not req.get("full_name"):
                     req = {**req, "full_name": page_name, "first_name": page_name.split()[0]}
 
-            # Check if invitation is already pending
-            pending_btn = self._find_visible_in(self._page, PENDING_BUTTON_SELECTORS, timeout_ms=1200)
+            # Fast check if invitation is already pending
+            pending_btn = self._find_visible_in(self._page, PENDING_BUTTON_SELECTORS, timeout_ms=400)
             if pending_btn is not None and not self._is_in_aside(pending_btn):
                 return ConnectResult(
                     status="already_pending",
@@ -447,25 +452,25 @@ class PlaywrightConnector:
                 )
 
             # Look for primary Connect button in <main>
-            connect_btn = self._find_connect_button(req, timeout_ms=4000)
+            connect_btn = self._find_connect_button(req, timeout_ms=1800)
             via_more = False
 
             if connect_btn is None:
                 # Try the "More" dropdown inside the main profile card
-                more_btn = self._find_more_button(timeout_ms=2500)
+                more_btn = self._find_more_button(timeout_ms=1400)
                 if more_btn is not None:
                     more_btn.click()
-                    time.sleep(0.6)
-                    # Check if already a 1st-degree connection
-                    if self._find_visible_in(self._page, DROPDOWN_REMOVE_CONN_SELECTORS, timeout_ms=600) is not None:
+                    time.sleep(0.25)
+                    connect_btn = self._find_visible_in(self._page, DROPDOWN_CONNECT_SELECTORS, timeout_ms=1400)
+                    if connect_btn is not None:
+                        via_more = True
+                    elif self._find_visible_in(self._page, DROPDOWN_REMOVE_CONN_SELECTORS, timeout_ms=300) is not None:
                         self._page.keyboard.press("Escape")
                         return ConnectResult(
                             status="already_connected",
                             details="Already a 1st-degree connection on LinkedIn.",
                             detected_name=detected_name,
                         )
-                    connect_btn = self._find_visible_in(self._page, DROPDOWN_CONNECT_SELECTORS, timeout_ms=2500)
-                    via_more = connect_btn is not None
 
             if connect_btn is None:
                 shot = self._capture_debug_screenshot(f"connect_missing_{detected_name or 'profile'}")
@@ -497,14 +502,24 @@ class PlaywrightConnector:
                     return ConnectResult(status="quit", details="Stopped by user.", detected_name=detected_name)
 
             connect_btn.click()
-            time.sleep(random.uniform(0.8, 1.5))
 
-            # Handle the "Add a note to your invitation?" dialog (scans ALL matching visible dialogs, never blind .first)
-            dialog = self._find_invite_dialog(timeout_ms=6500)
+            # Fast path when sending without a note: click "Send without a note" as soon as it appears
+            if not (self.send_note and note):
+                send_no_note = self._find_visible_in(self._page, SEND_WITHOUT_NOTE_SELECTORS, timeout_ms=4500)
+                if send_no_note is not None and not send_no_note.is_disabled():
+                    send_no_note.click()
+                    time.sleep(random.uniform(0.4, 0.8))
+                    return ConnectResult(
+                        status="sent",
+                        details=f"Connection request sent to {detected_name or url}.",
+                        detected_name=detected_name,
+                    )
+
+            # Full modal path (for notes, email-verification prompts, or slow modals)
+            dialog = self._find_invite_dialog(timeout_ms=3500)
 
             if dialog is None:
-                # Some profiles send immediately or transition to Pending without a modal
-                if self._find_visible_in(self._page, PENDING_BUTTON_SELECTORS, timeout_ms=2000) is not None:
+                if self._find_visible_in(self._page, PENDING_BUTTON_SELECTORS, timeout_ms=1000) is not None:
                     return ConnectResult(
                         status="sent",
                         details=f"Connection request sent to {detected_name or url}.",
@@ -517,7 +532,6 @@ class PlaywrightConnector:
                     detected_name=detected_name,
                 )
 
-            # Check if LinkedIn asks for email verification (rare anti-spam prompt)
             try:
                 if dialog is not self._page and dialog.locator("input#email, input[name='email']").count() > 0:
                     self._page.keyboard.press("Escape")
@@ -531,17 +545,16 @@ class PlaywrightConnector:
 
             used_note = ""
             if self.send_note and note:
-                add_note_btn = self._find_visible_in(dialog, ADD_NOTE_SELECTORS, timeout_ms=3000)
+                add_note_btn = self._find_visible_in(dialog, ADD_NOTE_SELECTORS, timeout_ms=2000)
                 if add_note_btn is not None and not add_note_btn.is_disabled():
                     add_note_btn.click()
-                    time.sleep(0.5)
-                    textarea = self._find_visible_in(dialog, NOTE_TEXTAREA_SELECTORS, timeout_ms=3000)
+                    textarea = self._find_visible_in(dialog, NOTE_TEXTAREA_SELECTORS, timeout_ms=2000)
                     if textarea is not None:
                         trimmed = note[:MAX_CONNECTION_NOTE_LENGTH]
                         textarea.fill(trimmed)
                         used_note = trimmed
-                        time.sleep(0.4)
-                        send_btn = self._find_visible_in(dialog, SEND_INVITE_SELECTORS, timeout_ms=3000)
+                        time.sleep(0.2)
+                        send_btn = self._find_visible_in(dialog, SEND_INVITE_SELECTORS, timeout_ms=2000)
                         if send_btn is None or send_btn.is_disabled():
                             self._page.keyboard.press("Escape")
                             return ConnectResult(
@@ -550,15 +563,14 @@ class PlaywrightConnector:
                                 detected_name=detected_name,
                             )
                         send_btn.click()
-                        time.sleep(random.uniform(0.9, 1.8))
+                        time.sleep(random.uniform(0.4, 0.8))
                         return ConnectResult(
                             status="sent",
                             details=f"Connection request sent with note to {detected_name or url}.",
                             detected_name=detected_name,
                         )
 
-            # Send without note (either send_note=False, or free-tier note option unavailable)
-            send_no_note = self._find_visible_in(dialog, SEND_WITHOUT_NOTE_SELECTORS, timeout_ms=4000)
+            send_no_note = self._find_visible_in(dialog, SEND_WITHOUT_NOTE_SELECTORS, timeout_ms=2500)
             if send_no_note is None or send_no_note.is_disabled():
                 shot = self._capture_debug_screenshot(f"connect_no_send_{detected_name or 'profile'}")
                 self._page.keyboard.press("Escape")
@@ -569,7 +581,7 @@ class PlaywrightConnector:
                 )
 
             send_no_note.click()
-            time.sleep(random.uniform(0.9, 1.8))
+            time.sleep(random.uniform(0.4, 0.8))
             detail = f"Connection request sent to {detected_name or url}"
             if self.send_note and note and not used_note:
                 detail += " (sent without note because Add a note was unavailable)"
@@ -858,7 +870,10 @@ class ConnectionRequestRunner:
 
                 has_more = idx < len(targets) - 1
                 if has_more and result.status == "sent":
-                    delay = random_delay_seconds(self.config.min_delay_seconds, self.config.max_delay_seconds)
+                    delay = random_delay_seconds(
+                        self.config.connection_min_delay_seconds,
+                        self.config.connection_max_delay_seconds,
+                    )
                     if delay > 0:
                         self._emit({"type": "delay", "seconds": delay})
                         if self._interruptible_sleep(delay):

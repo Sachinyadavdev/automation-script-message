@@ -2,6 +2,8 @@
   "mode": "dry_run",
   "daily_limit": 15,
   "connection_daily_limit": 15,
+  "connection_min_delay_seconds": 10,
+  "connection_max_delay_seconds": 22,
   "connection_send_note": false,
   "connection_note_template": "",
   "min_delay_seconds": 35,

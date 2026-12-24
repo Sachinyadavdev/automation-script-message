@@ -237,6 +237,8 @@
     document.getElementById("cfg-conn-daily-limit").value = cfg.connection_daily_limit ?? 15;
     document.getElementById("cfg-min-delay").value = cfg.min_delay_seconds ?? 35;
     document.getElementById("cfg-max-delay").value = cfg.max_delay_seconds ?? 85;
+    document.getElementById("cfg-conn-min-delay").value = cfg.connection_min_delay_seconds ?? 10;
+    document.getElementById("cfg-conn-max-delay").value = cfg.connection_max_delay_seconds ?? 22;
     const behavior = getSendBehavior(cfg);
     document.getElementById("cfg-behavior-review").checked = behavior === "review";
     document.getElementById("cfg-behavior-auto").checked = behavior === "auto";
@@ -408,6 +410,10 @@
 
     document.getElementById("conn-quota-pill").textContent =
       `Today: ${sentToday} / ${limit > 0 ? limit : "∞"}`;
+    const quotaInput = document.getElementById("conn-quota-input");
+    if (quotaInput && document.activeElement !== quotaInput) {
+      quotaInput.value = limit;
+    }
     document.getElementById("conn-stat-connected").textContent = `Already Connected: ${a.already_connected ?? 0}`;
     document.getElementById("conn-stat-already-pending").textContent = `Already Pending: ${a.already_pending ?? 0}`;
     document.getElementById("conn-stat-ref-queued").textContent = `Referral Queued: ${refQueued}`;
@@ -920,6 +926,8 @@
           connection_daily_limit: Number(document.getElementById("cfg-conn-daily-limit").value),
           min_delay_seconds: Number(document.getElementById("cfg-min-delay").value),
           max_delay_seconds: Number(document.getElementById("cfg-max-delay").value),
+          connection_min_delay_seconds: Number(document.getElementById("cfg-conn-min-delay").value),
+          connection_max_delay_seconds: Number(document.getElementById("cfg-conn-max-delay").value),
           confirm_before_send: selected === "review",
           draft_only: selected === "draft",
           headless: document.getElementById("cfg-headless").checked,
@@ -1112,6 +1120,28 @@
         document.getElementById("conn-status-filter").value = state.connFilterStatus;
         loadConnectionRequests();
       });
+    });
+
+    document.getElementById("form-conn-quota").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const newLimit = Math.max(0, Math.min(200, Number(document.getElementById("conn-quota-input").value) || 0));
+        const res = await api("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({ connection_daily_limit: newLimit }),
+        });
+        state.config = res.config;
+        document.getElementById("cfg-conn-daily-limit").value = newLimit;
+        toast(
+          newLimit > 0
+            ? `Daily invite limit updated to ${newLimit}/day.`
+            : "Daily invite limit set to unlimited.",
+          "success"
+        );
+        await loadConnectionRequests();
+      } catch (err) {
+        toast(err.message, "error");
+      }
     });
 
     document.getElementById("btn-sync-accepted").addEventListener("click", async () => {

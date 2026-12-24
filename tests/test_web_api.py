@@ -27,6 +27,7 @@ class TestWebAPI(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.ctx.db.close()
+        self.ctx.insights_db.close()
         self.tmp.cleanup()
 
     def _req(self, method: str, path: str, body: dict | None = None):

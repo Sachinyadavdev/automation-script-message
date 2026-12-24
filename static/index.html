@@ -70,6 +70,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="queue">Outreach Queue</button>
       <button class="tab" data-tab="connect">Connection Requests</button>
+      <button class="tab" data-tab="network">My Network &amp; Contacts</button>
       <button class="tab" data-tab="draft">Message Draft</button>
       <button class="tab" data-tab="settings">Settings &amp; Safety</button>
       <button class="tab" data-tab="logs">Activity Log</button>
@@ -161,7 +162,14 @@
               <h3>New Connection Funnel</h3>
               <p class="muted">Tracked separately from your imported <code>Connections.csv</code> list.</p>
             </div>
-            <span class="pill pill-info" id="conn-quota-pill">Today: 0 / 15</span>
+            <div class="quota-inline-wrap">
+              <span class="pill pill-info" id="conn-quota-pill">Today: 0 / 15</span>
+              <form id="form-conn-quota" class="quota-inline-form" title="Set daily connection invite quota (0 = unlimited)">
+                <label for="conn-quota-input" class="muted">Limit:</label>
+                <input id="conn-quota-input" class="input quota-input" type="number" min="0" max="200" value="15" />
+                <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+              </form>
+            </div>
           </div>
           <div class="funnel-list">
             <div class="funnel-row">
@@ -274,6 +282,137 @@
       </div>
     </main>
 
+    <!-- TAB: MY NETWORK & CONTACTS (ISOLATED MODULE) -->
+    <main class="tab-panel" id="panel-network">
+      <section class="card network-hero-card">
+        <div class="network-hero-left">
+          <h2 id="ni-profile-name">Your LinkedIn Profile</h2>
+          <p class="muted" id="ni-profile-headline">Click <strong>Sync Counts</strong> to fetch your total followers and connections directly from your profile.</p>
+          <p class="muted" id="ni-profile-synced" style="margin-top:4px;"></p>
+        </div>
+        <div class="network-hero-counts">
+          <div class="hero-metric">
+            <span class="stat-label">Total Followers</span>
+            <span class="hero-metric-value accent-blue" id="ni-total-followers">—</span>
+          </div>
+          <div class="hero-metric">
+            <span class="stat-label">Total Connections</span>
+            <span class="hero-metric-value accent-green" id="ni-total-connections">—</span>
+          </div>
+          <button id="btn-ni-sync-stats" class="btn btn-primary">Sync Counts</button>
+        </div>
+      </section>
+
+      <div id="ni-job-banner" class="run-banner hidden">
+        <div class="run-banner-info">
+          <span class="spinner" id="ni-spinner"></span>
+          <strong id="ni-job-title">Syncing…</strong>
+          <span id="ni-job-detail" class="muted"></span>
+        </div>
+        <div class="run-banner-actions">
+          <button id="btn-ni-stop" class="btn btn-danger btn-sm">Stop</button>
+        </div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="ni-stat-card">
+          <span class="stat-label">Loaded Connections</span>
+          <span class="stat-value accent-green" id="ni-stat-conn">0</span>
+        </div>
+        <div class="ni-stat-card">
+          <span class="stat-label">Loaded Followers</span>
+          <span class="stat-value accent-blue" id="ni-stat-foll">0</span>
+        </div>
+        <div class="ni-stat-card">
+          <span class="stat-label">With Designation</span>
+          <span class="stat-value" id="ni-stat-desig">0</span>
+        </div>
+        <div class="ni-stat-card">
+          <span class="stat-label">With Email</span>
+          <span class="stat-value accent-amber" id="ni-stat-email">0</span>
+        </div>
+        <div class="ni-stat-card">
+          <span class="stat-label">With Phone</span>
+          <span class="stat-value accent-blue" id="ni-stat-phone">0</span>
+        </div>
+        <div class="ni-stat-card">
+          <span class="stat-label">Contact Info Checked</span>
+          <span class="stat-value accent-slate" id="ni-stat-checked">0</span>
+        </div>
+      </div>
+
+      <section class="card" style="margin-bottom:12px;padding:12px 16px;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <button id="btn-ni-load-connections" class="btn btn-primary btn-sm">Load All Connections</button>
+            <button id="btn-ni-load-followers" class="btn btn-secondary btn-sm">Load All Followers</button>
+            <span class="muted">List limit:</span>
+            <input id="ni-list-limit" class="input quota-input" type="number" min="10" max="5000" value="250" title="Max profiles to scroll & load per run" />
+            <span class="muted">|</span>
+            <button id="btn-ni-enrich" class="btn btn-secondary btn-sm">Load Contact Details</button>
+            <span class="muted">Batch:</span>
+            <input id="ni-enrich-limit" class="input quota-input" type="number" min="1" max="200" value="20" title="How many profiles to check for email/phone/location" />
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <label class="btn btn-secondary btn-sm file-btn">
+              Import CSV
+              <input id="file-ni-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
+            </label>
+            <a id="link-ni-export" href="/api/insights/export?relation=all" class="btn btn-secondary btn-sm">Export CSV</a>
+            <button id="btn-ni-clear" class="btn btn-ghost btn-sm" title="Clear all stored My Network &amp; Contacts data">Clear</button>
+          </div>
+        </div>
+        <p class="muted" style="margin:8px 0 0;">
+          Stored in a separate database (<code>data/network_insights.db</code>) so it never affects your Outreach Queue or Connection Requests. Email &amp; phone are only visible on LinkedIn when a 1st-degree connection shares them in their Contact Info.
+        </p>
+      </section>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="ni-search" type="search" class="input search-input" placeholder="Search name, designation, company, email, phone…" />
+          <select id="ni-relation-filter" class="input select-sm">
+            <option value="all">All (Connections &amp; Followers)</option>
+            <option value="connection">Connections only</option>
+            <option value="follower">Followers only</option>
+          </select>
+          <label class="toggle-item" style="margin:0;align-items:center;">
+            <input id="ni-filter-email" type="checkbox" />
+            <span>Has Email</span>
+          </label>
+          <label class="toggle-item" style="margin:0;align-items:center;">
+            <input id="ni-filter-phone" type="checkbox" />
+            <span>Has Phone</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Person</th>
+              <th>Type</th>
+              <th>Designation / Company</th>
+              <th>Location</th>
+              <th>Contact Details</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="ni-tbody">
+            <tr><td colspan="6" class="empty-state">No profiles loaded yet. Click <strong>Load All Connections</strong>, <strong>Load All Followers</strong>, or <strong>Import CSV</strong>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination-bar">
+        <span class="muted" id="ni-page-info">Showing 0 profiles</span>
+        <div class="pagination-controls">
+          <button id="btn-ni-prev" class="btn btn-secondary btn-sm">← Prev</button>
+          <span class="muted" id="ni-page-label">Page 1 / 1</span>
+          <button id="btn-ni-next" class="btn btn-secondary btn-sm">Next →</button>
+        </div>
+      </div>
+    </main>
+
     <!-- TAB 2: MESSAGE DRAFT -->
     <main class="tab-panel" id="panel-draft">
       <div class="split-grid">
@@ -371,6 +510,16 @@
             <div class="field">
               <label for="cfg-max-delay">Max Delay Between Messages (sec)</label>
               <input id="cfg-max-delay" class="input" type="number" min="0" max="900" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-conn-min-delay">Min Delay — Connection Requests (sec)</label>
+              <input id="cfg-conn-min-delay" class="input" type="number" min="0" max="600" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-conn-max-delay">Max Delay — Connection Requests (sec)</label>
+              <input id="cfg-conn-max-delay" class="input" type="number" min="0" max="900" />
             </div>
           </div>
 
@@ -623,7 +772,27 @@
     </div>
   </div>
 
+  <!-- MODAL: Network Insights Contact Details -->
+  <div id="modal-ni-detail" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="ni-detail-title">Contact Details</h3>
+          <p id="ni-detail-sub" class="muted"></p>
+        </div>
+        <button class="icon-btn" id="btn-ni-detail-close" aria-label="Close">×</button>
+      </div>
+      <div id="ni-detail-body" class="ni-detail-grid"></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="btn-ni-fetch-one">Fetch Details from LinkedIn</button>
+        <a id="ni-detail-link" href="#" target="_blank" rel="noopener" class="btn btn-primary">Open LinkedIn Profile ↗</a>
+        <button class="btn btn-secondary" id="btn-ni-detail-ok">Close</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
   <script src="/app.js"></script>
+  <script src="/network_insights.js"></script>
 </body>
 </html>
