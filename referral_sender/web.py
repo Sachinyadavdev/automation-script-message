@@ -21,6 +21,12 @@ from .database import Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .network_insights import NetworkInsightsController, NetworkInsightsDB
 from .runner import OutreachRunner
+from .session_manager import (
+    clear_session_profile,
+    interactive_login_and_save,
+    read_session_profile,
+    verify_session_live,
+)
 from .safety import normalize_linkedin_url
 from .senders.assisted import copy_to_clipboard
 from .senders.playwright_connector import ConnectionRequestRunner, DEFAULT_DISCOVERY_URL, DiscoveryRunner
@@ -286,6 +292,146 @@ class RunController:
             }
 
 
+class SessionController:
+    """Coordinates LinkedIn login, live session check, and logout safely."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        insights_db: NetworkInsightsDB | None = None,
+        is_busy_fn=None,
+    ) -> None:
+        self.config = config
+        self.insights_db = insights_db
+        self._is_busy_fn = is_busy_fn or (lambda: False)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self.busy = False
+        self.busy_action = ""
+        self.busy_message = ""
+        self.last_error = ""
+
+    def _current_profile(self) -> dict[str, Any]:
+        profile_dir = self.config.resolve_path(self.config.profile_dir)
+        data = read_session_profile(profile_dir)
+        # Seed display info from existing Network Insights snapshot if session metadata hasn't been written yet
+        if not data.get("full_name") and not data.get("profile_url") and self.insights_db is not None:
+            if data.get("has_saved_profile"):
+                snap = self.insights_db.get_snapshot()
+                if snap and (snap.get("full_name") or snap.get("profile_url")):
+                    data["logged_in"] = True
+                    data["full_name"] = snap.get("full_name") or ""
+                    data["headline"] = snap.get("headline") or ""
+                    data["profile_url"] = snap.get("profile_url") or ""
+                    data["checked_at"] = snap.get("synced_at") or ""
+        return data
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            base = self._current_profile()
+            base.update(
+                {
+                    "busy": self.busy,
+                    "busy_action": self.busy_action,
+                    "busy_message": self.busy_message,
+                    "last_error": self.last_error,
+                }
+            )
+            return base
+
+    def start_login(self) -> dict[str, Any]:
+        if not is_playwright_available():
+            raise ValueError("Playwright is not installed. Run: pip install playwright && playwright install chromium")
+        if self._is_busy_fn():
+            raise RuntimeError("Stop the running Playwright batch before starting a new login.")
+        with self._lock:
+            if self.busy:
+                return self.status()
+            self._stop_event.clear()
+            self.busy = True
+            self.busy_action = "login"
+            self.busy_message = "Opening LinkedIn login window…"
+            self.last_error = ""
+
+        def _worker() -> None:
+            profile_dir = self.config.resolve_path(self.config.profile_dir)
+            try:
+                def _on_status(msg: str) -> None:
+                    with self._lock:
+                        self.busy_message = msg
+
+                result = interactive_login_and_save(profile_dir, stop_event=self._stop_event, on_status=_on_status)
+                if result.get("logged_in") and self.insights_db is not None:
+                    self.insights_db.save_snapshot(
+                        {
+                            "full_name": result.get("full_name", ""),
+                            "headline": result.get("headline", ""),
+                            "profile_url": result.get("profile_url", ""),
+                        }
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = str(exc)
+            finally:
+                with self._lock:
+                    self.busy = False
+                    self.busy_action = ""
+                    self.busy_message = ""
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.status()
+
+    def start_check(self) -> dict[str, Any]:
+        if not is_playwright_available():
+            raise ValueError("Playwright is not installed. Run: pip install playwright && playwright install chromium")
+        if self._is_busy_fn():
+            raise RuntimeError("Stop the running Playwright batch before checking the session.")
+        with self._lock:
+            if self.busy:
+                return self.status()
+            self.busy = True
+            self.busy_action = "check"
+            self.busy_message = "Verifying active LinkedIn session…"
+            self.last_error = ""
+
+        def _worker() -> None:
+            profile_dir = self.config.resolve_path(self.config.profile_dir)
+            try:
+                result = verify_session_live(profile_dir, headless=True)
+                if result.get("logged_in") and self.insights_db is not None:
+                    self.insights_db.save_snapshot(
+                        {
+                            "full_name": result.get("full_name", ""),
+                            "headline": result.get("headline", ""),
+                            "profile_url": result.get("profile_url", ""),
+                        }
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = str(exc)
+            finally:
+                with self._lock:
+                    self.busy = False
+                    self.busy_action = ""
+                    self.busy_message = ""
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.status()
+
+    def logout(self) -> dict[str, Any]:
+        if self._is_busy_fn():
+            raise RuntimeError("Stop any running Playwright batch before logging out.")
+        self._stop_event.set()
+        with self._lock:
+            self.busy = False
+            self.busy_action = ""
+            self.busy_message = ""
+            self.last_error = ""
+        profile_dir = self.config.resolve_path(self.config.profile_dir)
+        clear_session_profile(profile_dir)
+        return self.status()
+
+
 class AppContext:
     def __init__(self, db: Database, config: AppConfig, config_path: Path | None = None) -> None:
         self.db = db
@@ -298,6 +444,11 @@ class AppContext:
             self.insights_db,
             config,
             is_other_runner_busy=lambda: self.runner.running,
+        )
+        self.session = SessionController(
+            config,
+            insights_db=self.insights_db,
+            is_busy_fn=lambda: self.runner.running or self.insights.running,
         )
         self._ensure_default_template()
 
@@ -535,6 +686,10 @@ def _make_handler(ctx: AppContext):
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
+                    return
+
+                if path == "/api/session":
+                    self._send_json({"session": ctx.session.status()})
                     return
 
                 if path == "/api/insights/state":
@@ -993,15 +1148,20 @@ def _make_handler(ctx: AppContext):
                     self._send_json({"stopping": True})
                     return
 
+                if path == "/api/session/login":
+                    self._send_json({"session": ctx.session.start_login()})
+                    return
+
+                if path == "/api/session/check":
+                    self._send_json({"session": ctx.session.start_check()})
+                    return
+
+                if path == "/api/session/logout":
+                    self._send_json({"session": ctx.session.logout()})
+                    return
+
                 if path == "/api/playwright/login":
-                    if not is_playwright_available():
-                        self._send_error_json(
-                            "Playwright is not installed. Run: pip install playwright && playwright install chromium",
-                            status=HTTPStatus.BAD_REQUEST,
-                        )
-                        return
-                    started = ctx.runner.launch_login_window()
-                    self._send_json({"started": started})
+                    self._send_json({"session": ctx.session.start_login(), "started": True})
                     return
 
                 self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
@@ -1035,6 +1195,7 @@ def _make_handler(ctx: AppContext):
                     ctx.config = updated
                     ctx.runner.config = updated
                     ctx.insights.config = updated
+                    ctx.session.config = updated
                     save_config(updated, ctx.config_path)
                     self._send_json({"config": updated.to_dict()})
                     return

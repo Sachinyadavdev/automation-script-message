@@ -18,6 +18,9 @@
       </div>
 
       <div class="topbar-actions">
+        <span id="session-topbar-badge" class="pill pill-muted">Account: Checking…</span>
+        <button id="btn-top-login" class="btn btn-primary btn-sm hidden">Login</button>
+        <button id="btn-top-logout" class="btn btn-secondary btn-sm hidden">Logout</button>
         <span id="quota-pill" class="pill pill-info">Today: 0 / 15</span>
         <span id="pw-pill" class="pill pill-muted">Playwright: Checking…</span>
         <button id="btn-load-sample" class="btn btn-secondary" title="Load sample contacts to try the app">Load Sample</button>
@@ -566,10 +569,14 @@
             </div>
           </div>
 
+          <div id="session-account-card" class="alert alert-info">Checking LinkedIn account session…</div>
+
           <div id="pw-status-box" class="alert alert-info"></div>
 
-          <div class="button-stack">
-            <button id="btn-pw-login" class="btn btn-primary">Open LinkedIn Login Window</button>
+          <div class="button-stack" style="flex-wrap:wrap;">
+            <button id="btn-pw-login" class="btn btn-primary">Login to LinkedIn</button>
+            <button id="btn-pw-check" class="btn btn-secondary">Verify Session</button>
+            <button id="btn-pw-logout" class="btn btn-danger">Logout</button>
           </div>
 
           <div class="helper-box">
@@ -794,5 +801,6 @@
   <div id="toast-container" class="toast-container"></div>
   <script src="/app.js"></script>
   <script src="/network_insights.js"></script>
+  <script src="/session.js"></script>
 </body>
 </html>

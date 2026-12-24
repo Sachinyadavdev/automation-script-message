@@ -948,18 +948,6 @@
       }
     });
 
-    document.getElementById("btn-pw-login").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/playwright/login", { method: "POST", body: "{}" });
-        toast(
-          res.started ? "Opened LinkedIn login browser window. Sign in manually." : "Login window is already open.",
-          "info"
-        );
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    });
-
     document.getElementById("btn-refresh-logs").addEventListener("click", loadLogs);
 
     // Connection Requests tab
