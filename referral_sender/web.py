@@ -1,0 +1,635 @@
+"""Local HTTP server + JSON REST API for the LinkedIn referral dashboard."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import io
+import json
+import mimetypes
+import re
+import threading
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .config import PROJECT_ROOT, AppConfig, save_config
+from .database import Database
+from .importer import import_bytes, import_file
+from .runner import OutreachRunner
+from .safety import normalize_linkedin_url
+from .senders.assisted import copy_to_clipboard
+from .senders.playwright_sender import is_playwright_available, open_login_session
+from .templating import extract_placeholders, has_unresolved_placeholders, resolve_message_for_contact
+
+STATIC_DIR = PROJECT_ROOT / "static"
+SAMPLES_DIR = PROJECT_ROOT / "samples"
+MAX_REQUEST_BYTES = 15 * 1024 * 1024
+
+CONTACT_ID_RE = re.compile(r"^/api/contacts/(\d+)$")
+CONTACT_ACTION_RE = re.compile(r"^/api/contacts/(\d+)/(preview|copy|open)$")
+
+
+class RunController:
+    """Coordinates a single background OutreachRunner with optional user confirmation."""
+
+    def __init__(self, db: Database, config: AppConfig) -> None:
+        self.db = db
+        self.config = config
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._confirm_event = threading.Event()
+        self._confirm_decision: str = "skip"
+        self.running = False
+        self.mode = config.mode
+        self.total = 0
+        self.processed = 0
+        self.events: list[dict[str, Any]] = []
+        self.summary: dict[str, Any] | None = None
+        self.pending_confirmation: dict[str, Any] | None = None
+        self.last_error = ""
+        self.login_window_open = False
+
+    def _on_event(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            etype = payload.get("type")
+            if etype == "start":
+                self.total = int(payload.get("total", 0))
+            elif etype == "contact_result":
+                self.processed += 1
+            elif etype == "error":
+                self.last_error = str(payload.get("message", ""))
+            elif etype == "done":
+                self.summary = payload.get("summary")
+                self.pending_confirmation = None
+            self.events.append(payload)
+            if len(self.events) > 200:
+                self.events = self.events[-200:]
+
+    def _confirm_callback(self, contact: dict[str, Any], message: str) -> str:
+        with self._lock:
+            self._confirm_event.clear()
+            self._confirm_decision = "skip"
+            self.pending_confirmation = {
+                "contact_id": contact["id"],
+                "full_name": contact["full_name"],
+                "company": contact["company"],
+                "position": contact["position"],
+                "profile_url": contact["profile_url"],
+                "message": message,
+            }
+
+        while not self._stop_event.is_set():
+            if self._confirm_event.wait(timeout=0.5):
+                with self._lock:
+                    self.pending_confirmation = None
+                    return self._confirm_decision
+
+        with self._lock:
+            self.pending_confirmation = None
+        return "quit"
+
+    def submit_confirmation(self, decision: str) -> bool:
+        if decision not in ("send", "draft", "skip", "quit"):
+            raise ValueError("Decision must be one of: send, draft, skip, quit.")
+        with self._lock:
+            if self.pending_confirmation is None:
+                return False
+            self._confirm_decision = decision
+            self._confirm_event.set()
+            return True
+
+    def start_run(
+        self,
+        mode: str | None = None,
+        contact_ids: list[int] | None = None,
+        limit: int | None = None,
+        template_override: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self.running:
+                raise RuntimeError("A batch run is already in progress.")
+            run_config = AppConfig(**self.config.to_dict())
+            if mode:
+                run_config.mode = mode
+                run_config.__post_init__()
+            if run_config.mode == "assisted":
+                # Assisted batches are driven interactively per contact in the dashboard UI.
+                raise RuntimeError("Use the Assisted Queue buttons on each contact row for interactive assisted sending.")
+
+            self._stop_event.clear()
+            self.running = True
+            self.mode = run_config.mode
+            self.total = 0
+            self.processed = 0
+            self.events = []
+            self.summary = None
+            self.pending_confirmation = None
+            self.last_error = ""
+
+        def _worker() -> None:
+            try:
+                runner = OutreachRunner(
+                    db=self.db,
+                    config=run_config,
+                    confirm_callback=self._confirm_callback,
+                    event_callback=self._on_event,
+                    stop_event=self._stop_event,
+                )
+                runner.run(contact_ids=contact_ids, limit=limit, template_override=template_override)
+            except Exception as exc:
+                self._on_event({"type": "error", "message": str(exc)})
+            finally:
+                with self._lock:
+                    self.running = False
+                    self.pending_confirmation = None
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+        return self.status()
+
+    def stop_run(self) -> None:
+        self._stop_event.set()
+        self._confirm_event.set()
+
+    def launch_login_window(self) -> bool:
+        with self._lock:
+            if self.login_window_open:
+                return False
+            self.login_window_open = True
+
+        def _login_worker() -> None:
+            try:
+                close_evt = threading.Event()
+                open_login_session(
+                    self.config.resolve_path(self.config.profile_dir),
+                    wait_callback=lambda: close_evt.wait(timeout=300),
+                )
+            except Exception as exc:
+                self.db.log_event(mode="playwright", status="failed", details=f"Login window error: {exc}")
+            finally:
+                with self._lock:
+                    self.login_window_open = False
+
+        threading.Thread(target=_login_worker, daemon=True).start()
+        return True
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.running,
+                "mode": self.mode,
+                "total": self.total,
+                "processed": self.processed,
+                "events": self.events[-50:],
+                "summary": self.summary,
+                "pending_confirmation": self.pending_confirmation,
+                "last_error": self.last_error,
+                "login_window_open": self.login_window_open,
+            }
+
+
+class AppContext:
+    def __init__(self, db: Database, config: AppConfig, config_path: Path | None = None) -> None:
+        self.db = db
+        self.config = config
+        self.config_path = config_path
+        self.runner = RunController(db, config)
+        self._ensure_default_template()
+
+    def _ensure_default_template(self) -> None:
+        if self.db.get_active_template() is None:
+            sample_tpl = SAMPLES_DIR / "referral_message.txt"
+            body = (
+                sample_tpl.read_text(encoding="utf-8")
+                if sample_tpl.exists()
+                else "Hi {first_name},\n\nI'd love to connect about the {target_role|Software Engineer} role at {company}."
+            )
+            self.db.save_template("Default Referral Draft", body, make_active=True)
+
+
+def _contacts_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
+    columns = [
+        "id",
+        "full_name",
+        "first_name",
+        "last_name",
+        "company",
+        "position",
+        "target_role",
+        "job_link",
+        "profile_url",
+        "email",
+        "status",
+        "message_source",
+        "attempts",
+        "sent_at",
+        "last_error",
+        "rendered_message",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def _make_handler(ctx: AppContext):
+    class ReferralRequestHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # Keep terminal output quiet
+
+        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_error_json(self, message: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
+            self._send_json({"error": message}, status=status)
+
+        def _read_json(self) -> dict[str, Any]:
+            length_str = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_str)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header.") from exc
+            if length > MAX_REQUEST_BYTES:
+                raise ValueError("Request body exceeds maximum size limit (15 MB).")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def _serve_static(self, rel_path: str) -> None:
+            safe_rel = rel_path.lstrip("/") or "index.html"
+            if safe_rel == "":
+                safe_rel = "index.html"
+            target = (STATIC_DIR / safe_rel).resolve()
+            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                self._send_error_json("Not found", status=HTTPStatus.NOT_FOUND)
+                return
+            content = target.read_bytes()
+            mime_type, _ = mimetypes.guess_type(str(target))
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{mime_type or 'application/octet-stream'}")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+
+            try:
+                if path == "/api/state":
+                    tpl = ctx.db.get_active_template()
+                    tpl_body = tpl["body"] if tpl else ""
+                    self._send_json(
+                        {
+                            "stats": ctx.db.get_stats(),
+                            "config": ctx.config.to_dict(),
+                            "template": tpl,
+                            "placeholders": extract_placeholders(tpl_body),
+                            "playwright_available": is_playwright_available(),
+                            "run": ctx.runner.status(),
+                        }
+                    )
+                    return
+
+                if path == "/api/contacts":
+                    status_filter = query.get("status", ["all"])[0]
+                    search = query.get("search", [""])[0]
+                    contacts = ctx.db.list_contacts(status=status_filter, search=search, limit=2000)
+                    tpl = ctx.db.get_active_template()
+                    tpl_body = tpl["body"] if tpl else ""
+                    for contact in contacts:
+                        rendered = resolve_message_for_contact(
+                            contact,
+                            tpl_body,
+                            prefer_custom_message=ctx.config.prefer_custom_message,
+                        )
+                        unresolved = has_unresolved_placeholders(rendered.text)
+                        contact["preview_message"] = rendered.text
+                        contact["preview_source"] = rendered.source
+                        contact["preview_missing"] = rendered.missing_keys
+                        contact["preview_valid"] = rendered.is_valid and not unresolved
+                    self._send_json({"contacts": contacts})
+                    return
+
+                if path == "/api/template":
+                    self._send_json({"template": ctx.db.get_active_template(), "templates": ctx.db.list_templates()})
+                    return
+
+                if path == "/api/run/status":
+                    self._send_json(ctx.runner.status())
+                    return
+
+                if path == "/api/logs":
+                    limit = min(500, max(10, int(query.get("limit", ["100"])[0])))
+                    self._send_json({"logs": ctx.db.list_logs(limit=limit)})
+                    return
+
+                if path == "/api/export":
+                    rows = ctx.db.list_contacts(limit=100000)
+                    data = _contacts_to_csv_bytes(rows)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="referral_outreach_report.csv"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                if path.startswith("/api/"):
+                    self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
+                    return
+
+                self._serve_static(path)
+            except Exception as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                if path == "/api/contacts":
+                    body = self._read_json()
+                    url = normalize_linkedin_url(body.get("profile_url"))
+                    payload = {
+                        "profile_url": url,
+                        "first_name": body.get("first_name", ""),
+                        "last_name": body.get("last_name", ""),
+                        "full_name": body.get("full_name", ""),
+                        "company": body.get("company", ""),
+                        "position": body.get("position", ""),
+                        "target_role": body.get("target_role", ""),
+                        "job_link": body.get("job_link", ""),
+                        "email": body.get("email", ""),
+                        "custom_note": body.get("custom_note", ""),
+                        "custom_message": body.get("custom_message", ""),
+                    }
+                    outcome, cid = ctx.db.upsert_contact(payload, overwrite_sent=False)
+                    self._send_json(
+                        {"outcome": outcome, "contact": ctx.db.get_contact(cid)},
+                        status=HTTPStatus.CREATED,
+                    )
+                    return
+
+                if path == "/api/contacts/reset":
+                    body = self._read_json()
+                    from_status = body.get("from_status", "failed")
+                    count = ctx.db.reset_statuses(from_status=from_status)
+                    self._send_json({"reset": count})
+                    return
+
+                action_match = CONTACT_ACTION_RE.match(path)
+                if action_match:
+                    cid = int(action_match.group(1))
+                    action = action_match.group(2)
+                    contact = ctx.db.get_contact(cid)
+                    if not contact:
+                        self._send_error_json("Contact not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    body = self._read_json()
+                    tpl_body = body.get("template")
+                    if tpl_body is None:
+                        active = ctx.db.get_active_template()
+                        tpl_body = active["body"] if active else ""
+                    rendered = resolve_message_for_contact(
+                        contact,
+                        tpl_body,
+                        prefer_custom_message=ctx.config.prefer_custom_message,
+                    )
+                    if action == "preview":
+                        self._send_json(
+                            {
+                                "message": rendered.text,
+                                "source": rendered.source,
+                                "missing_keys": rendered.missing_keys,
+                                "valid": rendered.is_valid and not has_unresolved_placeholders(rendered.text),
+                            }
+                        )
+                        return
+                    copied, backend = copy_to_clipboard(rendered.text)
+                    opened = False
+                    if action == "open":
+                        opened = bool(webbrowser.open(contact["profile_url"], new=2))
+                        ctx.db.update_contact(
+                            cid,
+                            {"rendered_message": rendered.text, "message_source": rendered.source},
+                        )
+                    self._send_json(
+                        {
+                            "copied": copied,
+                            "clipboard_backend": backend,
+                            "opened": opened,
+                            "message": rendered.text,
+                            "source": rendered.source,
+                            "missing_keys": rendered.missing_keys,
+                        }
+                    )
+                    return
+
+                if path == "/api/import":
+                    body = self._read_json()
+                    filename = str(body.get("filename") or "contacts.csv")
+                    overwrite_sent = bool(body.get("overwrite_sent", False))
+                    if body.get("content_b64"):
+                        raw = base64.b64decode(body["content_b64"])
+                    elif body.get("content_text") is not None:
+                        raw = str(body["content_text"]).encode("utf-8")
+                    else:
+                        raise ValueError("Provide either 'content_b64' or 'content_text'.")
+                    summary = import_bytes(ctx.db, filename, raw, overwrite_sent=overwrite_sent)
+                    self._send_json({"summary": summary.to_dict(), "stats": ctx.db.get_stats()})
+                    return
+
+                if path == "/api/import-sample":
+                    sample_csv = SAMPLES_DIR / "connections_sample.csv"
+                    summary = import_file(ctx.db, sample_csv, overwrite_sent=False)
+                    self._send_json({"summary": summary.to_dict(), "stats": ctx.db.get_stats()})
+                    return
+
+                if path == "/api/template/preview":
+                    body = self._read_json()
+                    cid = int(body.get("contact_id", 0))
+                    tpl_body = str(body.get("body") or "")
+                    contact = ctx.db.get_contact(cid)
+                    if not contact:
+                        contacts = ctx.db.list_contacts(limit=1)
+                        contact = contacts[0] if contacts else None
+                    if not contact:
+                        self._send_json({"message": tpl_body, "source": "template", "missing_keys": [], "valid": True})
+                        return
+                    rendered = resolve_message_for_contact(
+                        contact,
+                        tpl_body,
+                        prefer_custom_message=bool(body.get("prefer_custom_message", ctx.config.prefer_custom_message)),
+                    )
+                    self._send_json(
+                        {
+                            "contact_name": contact["full_name"],
+                            "message": rendered.text,
+                            "source": rendered.source,
+                            "missing_keys": rendered.missing_keys,
+                            "placeholders": extract_placeholders(tpl_body),
+                            "valid": rendered.is_valid and not has_unresolved_placeholders(rendered.text),
+                        }
+                    )
+                    return
+
+                if path == "/api/run/start":
+                    body = self._read_json()
+                    status = ctx.runner.start_run(
+                        mode=body.get("mode"),
+                        contact_ids=body.get("contact_ids"),
+                        limit=body.get("limit"),
+                        template_override=body.get("template_override"),
+                    )
+                    self._send_json(status)
+                    return
+
+                if path == "/api/run/confirm":
+                    body = self._read_json()
+                    accepted = ctx.runner.submit_confirmation(str(body.get("decision", "skip")))
+                    self._send_json({"accepted": accepted})
+                    return
+
+                if path == "/api/run/stop":
+                    ctx.runner.stop_run()
+                    self._send_json({"stopping": True})
+                    return
+
+                if path == "/api/playwright/login":
+                    if not is_playwright_available():
+                        self._send_error_json(
+                            "Playwright is not installed. Run: pip install playwright && playwright install chromium",
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    started = ctx.runner.launch_login_window()
+                    self._send_json({"started": started})
+                    return
+
+                self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+            except RuntimeError as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.CONFLICT)
+            except Exception as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                if path == "/api/template":
+                    body = self._read_json()
+                    tpl = ctx.db.save_template(
+                        name=str(body.get("name") or "Default Referral Draft"),
+                        body=str(body.get("body") or ""),
+                        make_active=True,
+                    )
+                    self._send_json({"template": tpl, "placeholders": extract_placeholders(tpl["body"])})
+                    return
+
+                if path == "/api/config":
+                    body = self._read_json()
+                    merged = ctx.config.to_dict()
+                    merged.update({k: v for k, v in body.items() if k in merged})
+                    updated = AppConfig(**merged)
+                    ctx.config = updated
+                    ctx.runner.config = updated
+                    save_config(updated, ctx.config_path)
+                    self._send_json({"config": updated.to_dict()})
+                    return
+
+                self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            match = CONTACT_ID_RE.match(parsed.path)
+            if not match:
+                self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
+                return
+            cid = int(match.group(1))
+            try:
+                body = self._read_json()
+                if "profile_url" in body:
+                    body["profile_url"] = normalize_linkedin_url(body["profile_url"])
+                if body.get("status") == "sent":
+                    updated = ctx.db.record_send_outcome(
+                        cid,
+                        status="sent",
+                        mode=ctx.config.mode,
+                        rendered_message=str(body.get("rendered_message") or ""),
+                        details="Marked sent from dashboard.",
+                    )
+                else:
+                    updated = ctx.db.update_contact(cid, body)
+                if updated is None:
+                    self._send_error_json("Contact not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"contact": updated, "stats": ctx.db.get_stats()})
+            except ValueError as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            match = CONTACT_ID_RE.match(parsed.path)
+            if not match:
+                self._send_error_json("Endpoint not found", status=HTTPStatus.NOT_FOUND)
+                return
+            cid = int(match.group(1))
+            deleted = ctx.db.delete_contact(cid)
+            if not deleted:
+                self._send_error_json("Contact not found", status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"deleted": True, "stats": ctx.db.get_stats()})
+
+    return ReferralRequestHandler
+
+
+def create_server(config: AppConfig, config_path: Path | None = None) -> tuple[ThreadingHTTPServer, AppContext]:
+    db = Database(config.resolve_path(config.db_path))
+    ctx = AppContext(db=db, config=config, config_path=config_path)
+    server = ThreadingHTTPServer((config.host, config.port), _make_handler(ctx))
+    return server, ctx
+
+
+def run_web_app(
+    config: AppConfig,
+    open_browser: bool = True,
+    config_path: Path | None = None,
+) -> None:
+    server, ctx = create_server(config, config_path=config_path)
+    url = f"http://{config.host}:{config.port}/"
+    print(f"LinkedIn Referral Outreach Dashboard running at {url}")
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        ctx.runner.stop_run()
+        server.server_close()
+        ctx.db.close()

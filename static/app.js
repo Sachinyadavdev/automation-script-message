@@ -1,0 +1,649 @@
+(() => {
+  "use strict";
+
+  const state = {
+    config: {},
+    stats: {},
+    contacts: [],
+    template: null,
+    playwrightAvailable: false,
+    filterStatus: "all",
+    search: "",
+    activeModalContact: null,
+    pollTimer: null,
+    wasRunning: false,
+  };
+
+  function esc(value) {
+    return String(value ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#039;");
+  }
+
+  function toast(message, kind = "info") {
+    const container = document.getElementById("toast-container");
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => el.remove(), 3600);
+  }
+
+  async function api(url, options = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function statusPill(status) {
+    const map = {
+      pending: "pill-blue",
+      drafted: "pill-amber",
+      sent: "pill-green",
+      skipped: "pill-muted",
+      failed: "pill-red",
+    };
+    return `<span class="pill ${map[status] || "pill-muted"}">${esc(status)}</span>`;
+  }
+
+  function openModal(id) {
+    document.getElementById(id).classList.remove("hidden");
+  }
+  function closeModal(id) {
+    document.getElementById(id).classList.add("hidden");
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tabName}`));
+    if (tabName === "draft") {
+      populatePreviewSelect();
+      refreshLivePreview();
+    } else if (tabName === "logs") {
+      loadLogs();
+    }
+  }
+
+  function renderStats() {
+    const s = state.stats || {};
+    document.getElementById("stat-total").textContent = s.total ?? 0;
+    document.getElementById("stat-pending").textContent = s.pending ?? 0;
+    document.getElementById("stat-drafted").textContent = s.drafted ?? 0;
+    document.getElementById("stat-sent").textContent = s.sent ?? 0;
+    document.getElementById("stat-skipped").textContent = s.skipped ?? 0;
+    document.getElementById("stat-failed").textContent = s.failed ?? 0;
+
+    const limit = state.config.daily_limit || 0;
+    document.getElementById("quota-pill").textContent =
+      `Today: ${s.sent_today ?? 0} / ${limit > 0 ? limit : "∞"}`;
+
+    document.querySelectorAll(".stat-card").forEach((c) => {
+      c.classList.toggle("active", c.dataset.filter === state.filterStatus);
+    });
+  }
+
+  function renderPlaywrightStatus() {
+    const badge = document.getElementById("pw-pill");
+    const box = document.getElementById("pw-status-box");
+    const btnLogin = document.getElementById("btn-pw-login");
+    const btnRun = document.getElementById("btn-start-playwright");
+
+    if (state.playwrightAvailable) {
+      badge.textContent = "Playwright: Ready";
+      badge.className = "pill pill-green";
+      box.innerHTML = "<strong>Playwright is installed.</strong> Click <em>Open LinkedIn Login Window</em> once to sign in and save your browser session locally.";
+      btnLogin.disabled = false;
+      btnRun.disabled = false;
+    } else {
+      badge.textContent = "Playwright: Not installed";
+      badge.className = "pill pill-amber";
+      box.innerHTML = "<strong>Playwright is optional.</strong> Assisted mode (Copy &amp; Open) works right now with zero installs. To enable browser automation, run:<br><code>pip install playwright &amp;&amp; playwright install chromium</code>";
+      btnLogin.disabled = true;
+      btnRun.disabled = false; // Show friendly error toast on click
+    }
+  }
+
+  function renderContacts() {
+    const tbody = document.getElementById("contacts-tbody");
+    if (!state.contacts.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No contacts match this view. Import your CSV/XLSX or click <strong>Load Sample</strong>.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = state.contacts
+      .map((c) => {
+        const srcBadge =
+          c.preview_source === "custom_message"
+            ? `<span class="pill pill-info">custom</span>`
+            : `<span class="pill pill-muted">template</span>`;
+        const validBadge = c.preview_valid
+          ? `<span class="pill pill-green">ready</span>`
+          : `<span class="pill pill-red">missing: ${esc((c.preview_missing || []).join(", ") || "check")}</span>`;
+        const errHtml = c.last_error ? `<div class="error-note">${esc(c.last_error)}</div>` : "";
+        const roleLine = [c.position, c.company].filter(Boolean).join(" @ ") || "—";
+        const targetLine = c.target_role ? `<div class="muted">Target: ${esc(c.target_role)}</div>` : "";
+
+        return `
+          <tr data-id="${c.id}">
+            <td>
+              <div class="contact-name">${esc(c.full_name || "Unnamed")}</div>
+              <a class="contact-link" href="${esc(c.profile_url)}" target="_blank" rel="noopener">Open profile ↗</a>
+            </td>
+            <td>
+              <div>${esc(roleLine)}</div>
+              ${targetLine}
+            </td>
+            <td>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px;">${srcBadge}${validBadge}</div>
+              <div class="muted">${esc((c.preview_message || "").slice(0, 72))}${(c.preview_message || "").length > 72 ? "…" : ""}</div>
+              ${errHtml}
+            </td>
+            <td>
+              ${statusPill(c.status)}
+              ${c.sent_at ? `<div class="muted" style="margin-top:4px;">${esc(c.sent_at.slice(0, 10))}</div>` : ""}
+            </td>
+            <td class="col-actions">
+              <div class="row-actions">
+                <button class="btn btn-primary btn-sm" data-act="open" data-id="${c.id}" title="Copy message & open LinkedIn">Copy &amp; Open</button>
+                <button class="btn btn-secondary btn-sm" data-act="preview" data-id="${c.id}">Preview</button>
+                ${c.status !== "sent" ? `<button class="btn btn-secondary btn-sm" data-act="sent" data-id="${c.id}">Sent</button>` : ""}
+                ${c.status === "pending" ? `<button class="btn btn-ghost btn-sm" data-act="skip" data-id="${c.id}">Skip</button>` : ""}
+                <button class="btn btn-ghost btn-sm" data-act="delete" data-id="${c.id}" title="Delete">×</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  function hydrateSettings() {
+    const cfg = state.config || {};
+    document.getElementById("cfg-mode").value = cfg.mode || "dry_run";
+    document.getElementById("cfg-daily-limit").value = cfg.daily_limit ?? 15;
+    document.getElementById("cfg-min-delay").value = cfg.min_delay_seconds ?? 35;
+    document.getElementById("cfg-max-delay").value = cfg.max_delay_seconds ?? 85;
+    document.getElementById("cfg-confirm").checked = Boolean(cfg.confirm_before_send);
+    document.getElementById("cfg-draft-only").checked = Boolean(cfg.draft_only);
+    document.getElementById("cfg-headless").checked = Boolean(cfg.headless);
+    document.getElementById("chk-prefer-custom").checked = cfg.prefer_custom_message !== false;
+  }
+
+  function hydrateTemplate() {
+    const tpl = state.template || {};
+    document.getElementById("tpl-name").value = tpl.name || "Default Referral Draft";
+    document.getElementById("tpl-body").value = tpl.body || "";
+  }
+
+  function populatePreviewSelect() {
+    const sel = document.getElementById("preview-contact-select");
+    const prev = sel.value;
+    if (!state.contacts.length) {
+      sel.innerHTML = `<option value="">No contacts</option>`;
+      return;
+    }
+    sel.innerHTML = state.contacts
+      .slice(0, 200)
+      .map((c) => `<option value="${c.id}">${esc(c.full_name || c.profile_url)} — ${esc(c.company || "No company")}</option>`)
+      .join("");
+    if (prev && [...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
+  }
+
+  async function refreshLivePreview() {
+    const sel = document.getElementById("preview-contact-select");
+    const body = document.getElementById("tpl-body").value;
+    const preferCustom = document.getElementById("chk-prefer-custom").checked;
+    const metaEl = document.getElementById("preview-meta");
+    const warnEl = document.getElementById("preview-warning");
+    const boxEl = document.getElementById("preview-box");
+
+    if (!sel.value) {
+      metaEl.innerHTML = "";
+      warnEl.classList.add("hidden");
+      boxEl.textContent = body || "Import a contact to preview your personalized message.";
+      return;
+    }
+
+    try {
+      const res = await api("/api/template/preview", {
+        method: "POST",
+        body: JSON.stringify({
+          contact_id: Number(sel.value),
+          body,
+          prefer_custom_message: preferCustom,
+        }),
+      });
+      metaEl.innerHTML = `
+        <span class="pill pill-info">Source: ${esc(res.source)}</span>
+        <span class="pill ${res.valid ? "pill-green" : "pill-red"}">${res.valid ? "Ready to send" : "Needs attention"}</span>
+        <span class="pill pill-muted">${res.message.length} chars</span>
+      `;
+      if (res.missing_keys && res.missing_keys.length) {
+        warnEl.textContent = `Missing fields for ${res.contact_name || "this contact"}: ${res.missing_keys.join(", ")}. Add defaults like {field|fallback} or fill the column.`;
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.classList.add("hidden");
+      }
+      boxEl.textContent = res.message;
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function loadStateAndContacts() {
+    const [st, cs] = await Promise.all([
+      api("/api/state"),
+      api(`/api/contacts?status=${encodeURIComponent(state.filterStatus)}&search=${encodeURIComponent(state.search)}`),
+    ]);
+    state.stats = st.stats;
+    state.config = st.config;
+    state.template = st.template;
+    state.playwrightAvailable = st.playwright_available;
+    state.contacts = cs.contacts;
+
+    renderStats();
+    renderPlaywrightStatus();
+    renderContacts();
+    hydrateSettings();
+    hydrateTemplate();
+    updateRunBanner(st.run);
+  }
+
+  async function loadContactsOnly() {
+    const [st, cs] = await Promise.all([
+      api("/api/state"),
+      api(`/api/contacts?status=${encodeURIComponent(state.filterStatus)}&search=${encodeURIComponent(state.search)}`),
+    ]);
+    state.stats = st.stats;
+    state.contacts = cs.contacts;
+    renderStats();
+    renderContacts();
+  }
+
+  async function loadLogs() {
+    const data = await api("/api/logs?limit=100");
+    const tbody = document.getElementById("logs-tbody");
+    if (!data.logs.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No activity yet.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = data.logs
+      .map(
+        (l) => `
+          <tr>
+            <td class="muted">${esc((l.created_at || "").replace("T", " ").slice(0, 19))}</td>
+            <td><span class="pill pill-muted">${esc(l.mode)}</span></td>
+            <td>${esc(l.full_name || "—")}</td>
+            <td>${statusPill(l.status)}</td>
+            <td>${esc(l.details || "")}</td>
+          </tr>
+        `
+      )
+      .join("");
+  }
+
+  function updateRunBanner(run) {
+    const banner = document.getElementById("run-banner");
+    const title = document.getElementById("run-banner-title");
+    const detail = document.getElementById("run-banner-detail");
+    const spinner = document.getElementById("run-spinner");
+    const stopBtn = document.getElementById("btn-stop-run");
+
+    if (run && run.running) {
+      state.wasRunning = true;
+      banner.classList.remove("hidden");
+      spinner.classList.remove("hidden");
+      stopBtn.classList.remove("hidden");
+      title.textContent = `Running (${run.mode}): ${run.processed} / ${run.total || "?"}`;
+      const last = (run.events || []).slice(-1)[0];
+      detail.textContent = last ? (last.details || last.message || (last.seconds ? `Waiting ${last.seconds}s…` : "")) : "";
+
+      if (run.pending_confirmation) {
+        const pc = run.pending_confirmation;
+        document.getElementById("confirm-target").textContent = `${pc.full_name} (${pc.position || ""} @ ${pc.company || ""})`;
+        document.getElementById("confirm-body").textContent = pc.message;
+        openModal("modal-confirm");
+      } else {
+        closeModal("modal-confirm");
+      }
+      schedulePoll();
+    } else {
+      closeModal("modal-confirm");
+      if (state.wasRunning) {
+        state.wasRunning = false;
+        loadContactsOnly();
+        if (run && run.summary) {
+          const s = run.summary;
+          toast(
+            `Finished (${s.mode}): sent=${s.sent}, drafted=${s.drafted}, previewed=${s.previewed}, skipped=${s.skipped}, failed=${s.failed}` +
+              (s.stopped_reason ? ` — ${s.stopped_reason}` : ""),
+            s.failed > 0 ? "info" : "success"
+          );
+        }
+      }
+      if (run && run.last_error) {
+        banner.classList.remove("hidden");
+        spinner.classList.add("hidden");
+        stopBtn.classList.add("hidden");
+        title.textContent = "Last run stopped with error";
+        detail.textContent = run.last_error;
+      } else {
+        banner.classList.add("hidden");
+      }
+      if (state.pollTimer) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+      }
+    }
+  }
+
+  function schedulePoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(async () => {
+      try {
+        const run = await api("/api/run/status");
+        updateRunBanner(run);
+        if (run.running) await loadContactsOnly();
+      } catch (_) {
+        // ignore transient poll error
+      }
+    }, 1200);
+  }
+
+  async function startBatch(mode) {
+    try {
+      const status = await api("/api/run/start", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      updateRunBanner(status);
+      toast(`Started ${mode} run.`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function wireEvents() {
+    // Tabs
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // Stat filter cards
+    document.querySelectorAll(".stat-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        state.filterStatus = card.dataset.filter;
+        document.getElementById("status-filter").value = state.filterStatus;
+        switchTab("queue");
+        loadContactsOnly();
+      });
+    });
+
+    // Search & filter
+    let searchTimer = null;
+    document.getElementById("search-input").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(loadContactsOnly, 220);
+    });
+    document.getElementById("status-filter").addEventListener("change", (e) => {
+      state.filterStatus = e.target.value;
+      loadContactsOnly();
+    });
+
+    // Import file
+    document.getElementById("file-import").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        const b64 = btoa(binary);
+        const res = await api("/api/import", {
+          method: "POST",
+          body: JSON.stringify({ filename: file.name, content_b64: b64 }),
+        });
+        const s = res.summary;
+        toast(`Imported ${s.inserted} new, updated ${s.updated}, skipped ${s.skipped_sent} sent / ${s.skipped_invalid} invalid.`, "success");
+        await loadContactsOnly();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    // Load sample
+    document.getElementById("btn-load-sample").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/import-sample", { method: "POST", body: "{}" });
+        toast(`Loaded sample contacts: ${res.summary.inserted} new, ${res.summary.updated} updated.`, "success");
+        await loadContactsOnly();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Contact row actions
+    document.getElementById("contacts-tbody").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-act]");
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const act = btn.dataset.act;
+      const contact = state.contacts.find((c) => c.id === id);
+      if (!contact) return;
+
+      try {
+        if (act === "open") {
+          const res = await api(`/api/contacts/${id}/open`, { method: "POST", body: "{}" });
+          toast(res.copied ? `Copied & opened ${contact.full_name}'s profile!` : `Opened profile (${res.clipboard_backend}).`, "success");
+        } else if (act === "preview") {
+          state.activeModalContact = contact;
+          const res = await api(`/api/contacts/${id}/preview`, { method: "POST", body: "{}" });
+          document.getElementById("modal-preview-title").textContent = `Message for ${contact.full_name || "Contact"}`;
+          document.getElementById("modal-preview-sub").textContent = `${contact.position || ""} @ ${contact.company || ""} • Source: ${res.source}`;
+          document.getElementById("modal-preview-body").textContent = res.message;
+          const warn = document.getElementById("modal-preview-warning");
+          if (res.missing_keys && res.missing_keys.length) {
+            warn.textContent = `Missing placeholders: ${res.missing_keys.join(", ")}`;
+            warn.classList.remove("hidden");
+          } else {
+            warn.classList.add("hidden");
+          }
+          openModal("modal-preview");
+        } else if (act === "sent") {
+          await api(`/api/contacts/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: "sent", rendered_message: contact.preview_message || "" }),
+          });
+          toast(`Marked ${contact.full_name} as sent.`, "success");
+          await loadContactsOnly();
+        } else if (act === "skip") {
+          await api(`/api/contacts/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: "skipped" }),
+          });
+          await loadContactsOnly();
+        } else if (act === "delete") {
+          await api(`/api/contacts/${id}`, { method: "DELETE" });
+          await loadContactsOnly();
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Modal preview actions
+    document.getElementById("btn-modal-copy").addEventListener("click", async () => {
+      if (!state.activeModalContact) return;
+      try {
+        await api(`/api/contacts/${state.activeModalContact.id}/copy`, { method: "POST", body: "{}" });
+        toast("Copied personalized message to clipboard.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    document.getElementById("btn-modal-open").addEventListener("click", async () => {
+      if (!state.activeModalContact) return;
+      try {
+        await api(`/api/contacts/${state.activeModalContact.id}/open`, { method: "POST", body: "{}" });
+        toast("Copied & opened LinkedIn profile!", "success");
+        closeModal("modal-preview");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Modal close buttons
+    document.querySelectorAll("[data-close]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.close));
+    });
+
+    // Add contact modal
+    document.getElementById("btn-add-contact").addEventListener("click", () => openModal("modal-add"));
+    document.getElementById("form-add-contact").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/contacts", {
+          method: "POST",
+          body: JSON.stringify({
+            profile_url: document.getElementById("add-url").value,
+            first_name: document.getElementById("add-first").value,
+            last_name: document.getElementById("add-last").value,
+            company: document.getElementById("add-company").value,
+            position: document.getElementById("add-position").value,
+            target_role: document.getElementById("add-role").value,
+            job_link: document.getElementById("add-job-link").value,
+            custom_note: document.getElementById("add-note").value,
+            custom_message: document.getElementById("add-custom-msg").value,
+          }),
+        });
+        e.target.reset();
+        closeModal("modal-add");
+        toast("Connection saved.", "success");
+        await loadContactsOnly();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Reset failed
+    document.getElementById("btn-reset-failed").addEventListener("click", async () => {
+      const res = await api("/api/contacts/reset", { method: "POST", body: JSON.stringify({ from_status: "failed" }) });
+      toast(`Reset ${res.reset} failed contact(s) to pending.`, "info");
+      await loadContactsOnly();
+    });
+
+    // Batch actions
+    document.getElementById("btn-dry-run").addEventListener("click", () => startBatch("dry_run"));
+    document.getElementById("btn-start-playwright").addEventListener("click", () => startBatch("playwright"));
+    document.getElementById("btn-stop-run").addEventListener("click", async () => {
+      await api("/api/run/stop", { method: "POST", body: "{}" });
+      toast("Stopping batch…");
+    });
+
+    // Playwright confirm modal
+    document.querySelectorAll("[data-confirm]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api("/api/run/confirm", {
+            method: "POST",
+            body: JSON.stringify({ decision: btn.dataset.confirm }),
+          });
+          closeModal("modal-confirm");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
+
+    // Draft template editor
+    document.querySelectorAll(".chip[data-insert]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const ta = document.getElementById("tpl-body");
+        const start = ta.selectionStart ?? ta.value.length;
+        const end = ta.selectionEnd ?? start;
+        const token = chip.dataset.insert;
+        ta.value = ta.value.slice(0, start) + token + ta.value.slice(end);
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = start + token.length;
+        refreshLivePreview();
+      });
+    });
+
+    let previewTimer = null;
+    document.getElementById("tpl-body").addEventListener("input", () => {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshLivePreview, 220);
+    });
+    document.getElementById("preview-contact-select").addEventListener("change", refreshLivePreview);
+    document.getElementById("chk-prefer-custom").addEventListener("change", refreshLivePreview);
+
+    document.getElementById("btn-save-template").addEventListener("click", async () => {
+      try {
+        const name = document.getElementById("tpl-name").value;
+        const body = document.getElementById("tpl-body").value;
+        const preferCustom = document.getElementById("chk-prefer-custom").checked;
+        await api("/api/template", { method: "PUT", body: JSON.stringify({ name, body }) });
+        await api("/api/config", { method: "PUT", body: JSON.stringify({ prefer_custom_message: preferCustom }) });
+        state.template = { name, body };
+        state.config.prefer_custom_message = preferCustom;
+        toast("Draft saved & queue previews updated.", "success");
+        await loadContactsOnly();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Settings
+    document.getElementById("btn-save-config").addEventListener("click", async () => {
+      try {
+        const payload = {
+          mode: document.getElementById("cfg-mode").value,
+          daily_limit: Number(document.getElementById("cfg-daily-limit").value),
+          min_delay_seconds: Number(document.getElementById("cfg-min-delay").value),
+          max_delay_seconds: Number(document.getElementById("cfg-max-delay").value),
+          confirm_before_send: document.getElementById("cfg-confirm").checked,
+          draft_only: document.getElementById("cfg-draft-only").checked,
+          headless: document.getElementById("cfg-headless").checked,
+        };
+        const res = await api("/api/config", { method: "PUT", body: JSON.stringify(payload) });
+        state.config = res.config;
+        renderStats();
+        toast("Settings saved.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-pw-login").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/playwright/login", { method: "POST", body: "{}" });
+        toast(
+          res.started ? "Opened LinkedIn login browser window. Sign in manually." : "Login window is already open.",
+          "info"
+        );
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-refresh-logs").addEventListener("click", loadLogs);
+  }
+
+  wireEvents();
+  loadStateAndContacts().catch((err) => toast(`Failed to load dashboard: ${err.message}`, "error"));
+})();

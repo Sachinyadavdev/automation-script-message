@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinkedIn Referral Outreach</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">in</div>
+        <div>
+          <h1>Referral Outreach</h1>
+          <p class="subtitle">Personalized LinkedIn job referral sender</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="quota-pill" class="pill pill-info">Today: 0 / 15</span>
+        <span id="pw-pill" class="pill pill-muted">Playwright: Checking…</span>
+        <button id="btn-load-sample" class="btn btn-secondary" title="Load sample contacts to try the app">Load Sample</button>
+        <label class="btn btn-secondary file-btn">
+          Import CSV / XLSX
+          <input id="file-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
+        </label>
+        <a href="/api/export" class="btn btn-secondary">Export CSV</a>
+      </div>
+    </header>
+
+    <section class="stats-grid" id="stats-grid">
+      <button class="stat-card active" data-filter="all">
+        <span class="stat-label">Total</span>
+        <span class="stat-value" id="stat-total">0</span>
+      </button>
+      <button class="stat-card" data-filter="pending">
+        <span class="stat-label">Pending</span>
+        <span class="stat-value accent-blue" id="stat-pending">0</span>
+      </button>
+      <button class="stat-card" data-filter="drafted">
+        <span class="stat-label">Drafted</span>
+        <span class="stat-value accent-amber" id="stat-drafted">0</span>
+      </button>
+      <button class="stat-card" data-filter="sent">
+        <span class="stat-label">Sent</span>
+        <span class="stat-value accent-green" id="stat-sent">0</span>
+      </button>
+      <button class="stat-card" data-filter="skipped">
+        <span class="stat-label">Skipped</span>
+        <span class="stat-value accent-slate" id="stat-skipped">0</span>
+      </button>
+      <button class="stat-card" data-filter="failed">
+        <span class="stat-label">Failed</span>
+        <span class="stat-value accent-red" id="stat-failed">0</span>
+      </button>
+    </section>
+
+    <div id="run-banner" class="run-banner hidden">
+      <div class="run-banner-info">
+        <span class="spinner" id="run-spinner"></span>
+        <strong id="run-banner-title">Batch running…</strong>
+        <span id="run-banner-detail" class="muted"></span>
+      </div>
+      <div class="run-banner-actions">
+        <button id="btn-stop-run" class="btn btn-danger btn-sm">Stop</button>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="queue">Outreach Queue</button>
+      <button class="tab" data-tab="draft">Message Draft</button>
+      <button class="tab" data-tab="settings">Settings &amp; Safety</button>
+      <button class="tab" data-tab="logs">Activity Log</button>
+    </nav>
+
+    <!-- TAB 1: OUTREACH QUEUE -->
+    <main class="tab-panel active" id="panel-queue">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="search-input" type="search" class="input search-input" placeholder="Search name, company, role, URL…" />
+          <select id="status-filter" class="input select-sm">
+            <option value="all">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="drafted">Drafted</option>
+            <option value="sent">Sent</option>
+            <option value="skipped">Skipped</option>
+            <option value="failed">Failed</option>
+          </select>
+          <button id="btn-add-contact" class="btn btn-secondary">+ Add Contact</button>
+          <button id="btn-reset-failed" class="btn btn-secondary">Reset Failed</button>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-dry-run" class="btn btn-secondary">Dry-Run Validate</button>
+          <button id="btn-start-playwright" class="btn btn-primary">Run Playwright Batch</button>
+        </div>
+      </div>
+
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Connection</th>
+              <th>Company &amp; Role</th>
+              <th>Message</th>
+              <th>Status</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="contacts-tbody">
+            <tr>
+              <td colspan="5" class="empty-state">No contacts imported yet. Import your LinkedIn CSV/XLSX or click <strong>Load Sample</strong>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+
+    <!-- TAB 2: MESSAGE DRAFT -->
+    <main class="tab-panel" id="panel-draft">
+      <div class="split-grid">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>Personalized Referral Draft</h2>
+              <p class="muted">Use placeholders like <code>{first_name}</code>, <code>{company}</code>, or fallbacks like <code>{custom_note|default text}</code>. Double braces <code>{{var}}</code> also work.</p>
+            </div>
+            <button id="btn-save-template" class="btn btn-primary">Save Draft</button>
+          </div>
+
+          <div class="field">
+            <label for="tpl-name">Draft Name</label>
+            <input id="tpl-name" class="input" type="text" placeholder="Default Referral Draft" />
+          </div>
+
+          <div class="chip-row" id="placeholder-chips">
+            <span class="chip-hint">Insert:</span>
+            <button type="button" class="chip" data-insert="{first_name}">{first_name}</button>
+            <button type="button" class="chip" data-insert="{full_name}">{full_name}</button>
+            <button type="button" class="chip" data-insert="{company}">{company}</button>
+            <button type="button" class="chip" data-insert="{position}">{position}</button>
+            <button type="button" class="chip" data-insert="{target_role|Software Engineer}">{target_role}</button>
+            <button type="button" class="chip" data-insert="{job_link}">{job_link}</button>
+            <button type="button" class="chip" data-insert="{custom_note|}">{custom_note}</button>
+          </div>
+
+          <div class="field">
+            <textarea id="tpl-body" class="textarea" rows="13" placeholder="Paste your drafted referral message here…"></textarea>
+          </div>
+
+          <div class="inline-check">
+            <label>
+              <input id="chk-prefer-custom" type="checkbox" checked />
+              If a contact row already has its own <code>custom_message</code> column, use that instead of this template.
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>Live Preview</h2>
+              <p class="muted">Verify personalization before sending a single message.</p>
+            </div>
+            <select id="preview-contact-select" class="input select-sm"></select>
+          </div>
+
+          <div id="preview-meta" class="preview-meta"></div>
+          <div id="preview-warning" class="alert alert-warning hidden"></div>
+          <pre id="preview-box" class="message-preview">Import a contact to preview your personalized message.</pre>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 3: SETTINGS & SAFETY -->
+    <main class="tab-panel" id="panel-settings">
+      <div class="split-grid">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>Sending &amp; Safety Settings</h2>
+              <p class="muted">Configured guardrails protect your LinkedIn account and prevent duplicate messages.</p>
+            </div>
+            <button id="btn-save-config" class="btn btn-primary">Save Settings</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="cfg-mode">Default Mode</label>
+              <select id="cfg-mode" class="input">
+                <option value="dry_run">Dry-Run (preview only)</option>
+                <option value="assisted">Assisted (copy + open LinkedIn manually)</option>
+                <option value="playwright">Playwright (browser automation)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="cfg-daily-limit">Daily Send Limit (0 = unlimited)</label>
+              <input id="cfg-daily-limit" class="input" type="number" min="0" max="500" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-min-delay">Min Delay Between Messages (sec)</label>
+              <input id="cfg-min-delay" class="input" type="number" min="0" max="600" />
+            </div>
+
+            <div class="field">
+              <label for="cfg-max-delay">Max Delay Between Messages (sec)</label>
+              <input id="cfg-max-delay" class="input" type="number" min="0" max="900" />
+            </div>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-item">
+              <input id="cfg-confirm" type="checkbox" />
+              <span><strong>Confirm before sending each message</strong> — pause for review in Playwright mode</span>
+            </label>
+            <label class="toggle-item">
+              <input id="cfg-draft-only" type="checkbox" />
+              <span><strong>Draft-only mode</strong> — type the message into LinkedIn without clicking Send</span>
+            </label>
+            <label class="toggle-item">
+              <input id="cfg-headless" type="checkbox" />
+              <span><strong>Headless browser</strong> — run Playwright invisibly (not recommended for first runs)</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>LinkedIn Session Setup</h2>
+              <p class="muted">Playwright uses a local persistent Chromium profile. You log in manually once — your password is never stored.</p>
+            </div>
+          </div>
+
+          <div id="pw-status-box" class="alert alert-info"></div>
+
+          <div class="button-stack">
+            <button id="btn-pw-login" class="btn btn-primary">Open LinkedIn Login Window</button>
+          </div>
+
+          <div class="helper-box">
+            <h3>Recommended Workflow</h3>
+            <ol>
+              <li>Export your connections from LinkedIn (<em>Settings → Data privacy → Get a copy of your data → Connections</em>) or prepare your own CSV/XLSX.</li>
+              <li>Paste your personalized referral message in <strong>Message Draft</strong> and check the live preview.</li>
+              <li>Run <strong>Dry-Run Validate</strong> to catch missing placeholders.</li>
+              <li>Use <strong>Copy &amp; Open</strong> (zero automation risk) or run <strong>Playwright Batch</strong> with confirmation enabled and a conservative daily limit (10–20/day).</li>
+            </ol>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 4: ACTIVITY LOG -->
+    <main class="tab-panel" id="panel-logs">
+      <div class="toolbar">
+        <h2 style="margin:0;">Recent Activity</h2>
+        <button id="btn-refresh-logs" class="btn btn-secondary">Refresh</button>
+      </div>
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Mode</th>
+              <th>Contact</th>
+              <th>Status</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="logs-tbody">
+            <tr><td colspan="5" class="empty-state">No activity yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODAL: Message Preview -->
+  <div id="modal-preview" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-preview-title">Message Preview</h3>
+          <p id="modal-preview-sub" class="muted"></p>
+        </div>
+        <button class="icon-btn" data-close="modal-preview" aria-label="Close">×</button>
+      </div>
+      <div id="modal-preview-warning" class="alert alert-warning hidden"></div>
+      <pre id="modal-preview-body" class="message-preview"></pre>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="modal-preview">Close</button>
+        <button id="btn-modal-copy" class="btn btn-secondary">Copy Message</button>
+        <button id="btn-modal-open" class="btn btn-primary">Copy &amp; Open LinkedIn</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Add Contact -->
+  <div id="modal-add" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Add Connection</h3>
+        <button class="icon-btn" data-close="modal-add" aria-label="Close">×</button>
+      </div>
+      <form id="form-add-contact" class="form-grid">
+        <div class="field span-2">
+          <label for="add-url">LinkedIn Profile URL *</label>
+          <input id="add-url" class="input" required placeholder="https://www.linkedin.com/in/example-profile/" />
+        </div>
+        <div class="field">
+          <label for="add-first">First Name</label>
+          <input id="add-first" class="input" placeholder="Priya" />
+        </div>
+        <div class="field">
+          <label for="add-last">Last Name</label>
+          <input id="add-last" class="input" placeholder="Sharma" />
+        </div>
+        <div class="field">
+          <label for="add-company">Company</label>
+          <input id="add-company" class="input" placeholder="Acme Corp" />
+        </div>
+        <div class="field">
+          <label for="add-position">Their Position</label>
+          <input id="add-position" class="input" placeholder="Senior Engineer" />
+        </div>
+        <div class="field">
+          <label for="add-role">Target Role (for referral)</label>
+          <input id="add-role" class="input" placeholder="Backend Engineer" />
+        </div>
+        <div class="field">
+          <label for="add-job-link">Job Posting Link</label>
+          <input id="add-job-link" class="input" placeholder="https://careers.acme.com/jobs/123" />
+        </div>
+        <div class="field span-2">
+          <label for="add-note">Custom Note (optional)</label>
+          <input id="add-note" class="input" placeholder="Loved your post on distributed systems!" />
+        </div>
+        <div class="field span-2">
+          <label for="add-custom-msg">Full Custom Message (optional — overrides draft)</label>
+          <textarea id="add-custom-msg" class="textarea" rows="4" placeholder="Leave blank to use your saved Message Draft."></textarea>
+        </div>
+        <div class="modal-footer span-2">
+          <button type="button" class="btn btn-secondary" data-close="modal-add">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Connection</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Playwright Confirm Before Send -->
+  <div id="modal-confirm" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Review Before Sending</h3>
+          <p id="confirm-target" class="muted"></p>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:0;">Message is typed into the LinkedIn composer. Confirm your action:</p>
+      <pre id="confirm-body" class="message-preview"></pre>
+      <div class="modal-footer">
+        <button class="btn btn-danger" data-confirm="quit">Stop Batch</button>
+        <button class="btn btn-secondary" data-confirm="skip">Skip</button>
+        <button class="btn btn-secondary" data-confirm="draft">Keep as Draft</button>
+        <button class="btn btn-primary" data-confirm="send">Send Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
