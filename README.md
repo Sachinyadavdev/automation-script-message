@@ -85,11 +85,43 @@ python cli.py export data/referral_report.csv
 | Syntax | Behavior |
 |---|---|
 | `{first_name}` | Replaced with contact's first name; blocks sending if empty |
+| `{greeting_name}` | Cleaned first name for greetings (strips prefixes like `Er.`, `Dr.`, `Adv.` and fixes `ALL CAPS` while keeping names like `Erik`/`Drew` intact) |
 | `{company}` | Contact's company |
 | `{target_role\|Software Engineer}` | Uses `target_role`, otherwise falls back to `Software Engineer` |
 | `{custom_note\|I admire your work at {company}.}` | Nested fallback supported |
 | `{{role}}` | Jinja-style double braces also supported (`role` aliases `target_role`, then `position`) |
 | `{any_extra_column}` | Any extra column from your CSV/XLSX works automatically in `snake_case` |
+
+## Troubleshooting (Playwright)
+
+### `LinkedIn requires login or manual verification`
+Playwright uses its own isolated browser profile (`data/browser_profile/`), so it does **not** share cookies with your regular Chrome browser.
+
+1. Make sure no Playwright batch is running, then run this in the same terminal/environment you use for `python app.py`:
+   ```powershell
+   python cli.py login
+   ```
+2. A visible Chrome window will open at `https://www.linkedin.com/login`. **Sign in manually** and complete any 2FA / verification check until your LinkedIn **Feed** (`linkedin.com/feed/`) loads.
+3. Return to the terminal and **press Enter** so the browser closes cleanly and saves your session in `data/browser_profile/`.
+4. Retry **Run Playwright Batch** in the dashboard (or `python cli.py run --mode playwright --limit 5`).
+
+**Tips:**
+- Prefer `python cli.py login` over the dashboard's **Open LinkedIn Login Window** button, which currently keeps the profile open for up to 5 minutes (`timeout=300`) and can block a batch run started right afterward.
+- Keep **Headless browser** unchecked in **Settings & Safety** (`"headless": false` in `config.json`).
+- If you still hit the error after signing in, confirm you landed on `linkedin.com/feed/` (not `/login` or `/checkpoint/`) and that `python cli.py login` and `python app.py` are run from the same directory and Python environment.
+- For zero login/session setup (and zero automation risk), use **Copy & Open** (`assisted` mode) in the dashboard instead.
+
+### `Executable doesn't exist` (Chromium not downloaded)
+The app automatically falls back in order: **Playwright Chromium → system Google Chrome (`chrome`) → system Microsoft Edge (`msedge`)**. If you still want Playwright's bundled Chromium, run this in the same Python environment used for `app.py`:
+```powershell
+python -m playwright install chromium
+```
+
+### `Missing fields: company` when importing LinkedIn's basic `Connections.csv`
+Some LinkedIn exports only include `First Name`, `Last Name`, `URL`, and `Connected On`. Use a template that only relies on `{greeting_name}` or `{first_name}` — see `samples/referral_message_connections.txt`:
+```powershell
+python cli.py template --file samples/referral_message_connections.txt
+```
 
 ## Safety & Responsible Use
 

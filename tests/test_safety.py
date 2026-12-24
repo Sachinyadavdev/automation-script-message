@@ -60,6 +60,42 @@ class TestSafety(unittest.TestCase):
         self.assertEqual(result, "fake-context")
         self.assertEqual(calls, [None, "chrome"])
 
+    def test_recipient_and_aria_label_verification(self):
+        from referral_sender.senders.playwright_sender import (
+            _aria_label_matches_contact,
+            _recipient_matches_contact,
+        )
+
+        rohit = {
+            "first_name": "Rohit",
+            "last_name": "Yadav",
+            "full_name": "Rohit Yadav",
+            "profile_url": "https://www.linkedin.com/in/rohit-yadav-a736b912a/",
+        }
+        er_rahul = {
+            "first_name": "Er.Rahul",
+            "last_name": "Kumar",
+            "full_name": "Er.Rahul Kumar",
+            "profile_url": "https://www.linkedin.com/in/er-rahul-kumar-8828a7180/",
+        }
+
+        # Exact name / slug matches
+        self.assertTrue(_recipient_matches_contact("Rohit Yadav", [], rohit))
+        self.assertTrue(_recipient_matches_contact("New message", ["https://www.linkedin.com/in/rohit-yadav-a736b912a/"], rohit))
+        self.assertTrue(_recipient_matches_contact("Er.Rahul Kumar | AI Engineer", [], er_rahul))
+
+        # Wrong recipients and generic "New message" MUST be rejected
+        self.assertFalse(_recipient_matches_contact("Shubham Navgire", [], rohit))
+        self.assertFalse(_recipient_matches_contact("Vivek Sengar", [], rohit))
+        self.assertFalse(_recipient_matches_contact("New message", [], rohit))
+        self.assertFalse(_recipient_matches_contact("Ganesh Lokavarapu", [], er_rahul))
+
+        # Sidebar aria-labels MUST be rejected
+        self.assertTrue(_aria_label_matches_contact("Message Rohit Yadav", rohit))
+        self.assertTrue(_aria_label_matches_contact("", rohit))
+        self.assertFalse(_aria_label_matches_contact("Message Ganesh Lokavarapu", er_rahul))
+        self.assertFalse(_aria_label_matches_contact("Message Monika Saini", rohit))
+
 
 if __name__ == "__main__":
     unittest.main()

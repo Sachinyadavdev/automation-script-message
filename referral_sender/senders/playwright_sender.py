@@ -9,10 +9,12 @@ Important notes:
 from __future__ import annotations
 
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .base import ConfirmCallback, SendResult
 
@@ -21,33 +23,124 @@ LINKEDIN_LOGIN = "https://www.linkedin.com/login"
 
 AUTH_GATE_MARKERS = ("/login", "/uas/login", "/checkpoint/", "/authwall")
 
+# Strictly scoped to the profile's primary card inside <main> — never matches the
+# "More profiles for you" / "People also viewed" <aside> sidebar.
 MESSAGE_BUTTON_SELECTORS = [
-    "main button:has-text('Message')",
-    "section.artdeco-card button[aria-label^='Message']",
-    "button[aria-label^='Message ']",
-    "a[aria-label^='Message ']",
+    "main section.artdeco-card a[href*='/messaging/compose']",
+    "main section a[href*='/messaging/compose']",
+    "main section.artdeco-card button[aria-label^='Message ']",
+    "main section.artdeco-card a[aria-label^='Message ']",
+    "main section.artdeco-card button:has-text('Message')",
+    "main section.artdeco-card a:has-text('Message')",
+    "main section:first-of-type button:has-text('Message')",
+    "main section:first-of-type a:has-text('Message')",
 ]
 
-COMPOSER_SELECTORS = [
-    "div.msg-overlay-conversation-bubble div.msg-form__contenteditable[contenteditable='true']",
+OVERLAY_BUBBLE_SELECTOR = "div.msg-overlay-conversation-bubble"
+OVERLAY_HEADER_NAME_SELECTORS = [
+    "header .msg-overlay-bubble-header__title",
+    "header h2.msg-overlay-bubble-header__title",
+    ".artdeco-pill__text",
+]
+OVERLAY_CLOSE_SELECTORS = [
+    "button[aria-label^='Close your conversation']",
+    "button[aria-label^='Close ']",
+    "button.msg-overlay-bubble-header__control--close-btn",
+    "header button:has(svg[data-test-icon='close-small'])",
+]
+
+THREAD_CONTAINER_SELECTOR = "div.msg-thread"
+THREAD_HEADER_NAME_SELECTORS = [
+    "h2#thread-detail-jump-target",
+    ".msg-entity-lockup__entity-title",
+    ".msg-thread__link-to-profile",
+]
+
+COMPOSER_RELATIVE_SELECTORS = [
     "div.msg-form__contenteditable[contenteditable='true']",
     "div[role='textbox'][contenteditable='true']",
 ]
 
-SEND_BUTTON_SELECTORS = [
-    "div.msg-overlay-conversation-bubble button.msg-form__send-button",
+SEND_BUTTON_RELATIVE_SELECTORS = [
     "button.msg-form__send-button",
     "button[type='submit']:has-text('Send')",
 ]
 
 
+def _extract_profile_slug(url: str) -> str:
+    path = urlparse(url or "").path.strip("/").lower()
+    if path.startswith("in/"):
+        return path[3:].split("/")[0]
+    return ""
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _recipient_matches_contact(
+    header_text: str,
+    header_hrefs: list[str],
+    contact: dict[str, Any],
+) -> bool:
+    """Return True only when an open chat header confidently matches the target contact."""
+    target_slug = _extract_profile_slug(str(contact.get("profile_url") or ""))
+    if target_slug:
+        for href in header_hrefs:
+            href_slug = _extract_profile_slug(href)
+            if href_slug and href_slug == target_slug:
+                return True
+
+    norm_header = _normalize_text(header_text)
+    if not norm_header:
+        return False
+
+    norm_full = _normalize_text(str(contact.get("full_name") or ""))
+    norm_first = _normalize_text(str(contact.get("first_name") or ""))
+    norm_last = _normalize_text(str(contact.get("last_name") or ""))
+
+    if norm_full and norm_full in norm_header:
+        return True
+
+    header_tokens = set(norm_header.split())
+    first_tokens = [t for t in norm_first.split() if len(t) >= 2]
+    last_tokens = [t for t in norm_last.split() if len(t) >= 2]
+
+    if first_tokens and last_tokens:
+        return all(t in header_tokens for t in first_tokens) and all(t in header_tokens for t in last_tokens)
+
+    # Single-word name fallback: require exact match against the header (avoid "New message" or partial collision)
+    if first_tokens and not last_tokens:
+        return norm_header == norm_first
+
+    return False
+
+
+def _aria_label_matches_contact(aria_label: str, contact: dict[str, Any]) -> bool:
+    """Ensure a 'Message <Name>' button belongs to the target contact, not a sidebar card."""
+    label = (aria_label or "").strip()
+    if not label:
+        return True  # No aria-label (plain "Message" button inside main top card)
+    norm_label = _normalize_text(label)
+    if not norm_label.startswith("message"):
+        return True
+    target_part = norm_label[len("message") :].strip()
+    if not target_part:
+        return True
+    return _recipient_matches_contact(target_part, [], contact)
+
+
 def is_playwright_available() -> bool:
     try:
-        import playwright  # noqa: F401, type: ignore[import-not-found]
+        import playwright  # type: ignore[import-not-found]  # noqa: F401
 
         return True
     except ImportError:
         return False
+
+
+class _AuthGateError(RuntimeError):
+    """Raised when LinkedIn redirects to login, MFA, or a verification checkpoint."""
 
 
 def _import_sync_playwright():
@@ -172,7 +265,7 @@ class PlaywrightSender:
         assert self._page is not None
         url = (self._page.url or "").lower()
         if any(marker in url for marker in AUTH_GATE_MARKERS):
-            raise RuntimeError(
+            raise _AuthGateError(
                 "LinkedIn requires login or manual verification. "
                 "Run `python cli.py login` in a visible browser window, complete sign-in/verification yourself, and retry."
             )
@@ -191,17 +284,154 @@ class PlaywrightSender:
 
     def _find_first_visible(self, selectors: list[str], timeout_ms: int = 8000):
         assert self._page is not None
+        return self._find_first_visible_in(self._page, selectors, timeout_ms=timeout_ms)
+
+    def _find_first_visible_in(self, root, selectors: list[str], timeout_ms: int = 8000):
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
             for selector in selectors:
-                loc = self._page.locator(selector).first
+                loc = root.locator(selector).first
                 try:
-                    if loc.is_visible(timeout=250):
+                    if loc.is_visible(timeout=200):
                         return loc
                 except Exception:
                     continue
+            time.sleep(0.25)
+        return None
+
+    def _close_open_bubbles(self) -> None:
+        """Close any leftover LinkedIn chat overlay bubbles so we never type into a previous chat."""
+        assert self._page is not None
+        bubbles = self._page.locator(OVERLAY_BUBBLE_SELECTOR)
+        try:
+            count = bubbles.count()
+        except Exception:
+            return
+
+        # Close in reverse order so DOM shifts don't skip bubbles
+        for idx in range(count - 1, -1, -1):
+            bubble = bubbles.nth(idx)
+            closed = False
+            for sel in OVERLAY_CLOSE_SELECTORS:
+                btn = bubble.locator(sel).first
+                try:
+                    if btn.is_visible(timeout=150):
+                        btn.click(timeout=2000)
+                        time.sleep(0.2)
+                        closed = True
+                        break
+                except Exception:
+                    continue
+            if not closed:
+                continue
+
+    def _find_profile_message_button(self, contact: dict[str, Any], timeout_ms: int = 9000):
+        """Find the Message button strictly inside the main profile card, matching the contact."""
+        assert self._page is not None
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            for selector in MESSAGE_BUTTON_SELECTORS:
+                group = self._page.locator(selector)
+                try:
+                    count = min(group.count(), 5)
+                except Exception:
+                    continue
+                for idx in range(count):
+                    loc = group.nth(idx)
+                    try:
+                        if not loc.is_visible(timeout=150):
+                            continue
+                        # Reject anything accidentally inside an <aside> sidebar
+                        in_aside = loc.evaluate("el => Boolean(el.closest('aside'))")
+                        if in_aside:
+                            continue
+                        aria_label = loc.get_attribute("aria-label") or ""
+                        if not _aria_label_matches_contact(aria_label, contact):
+                            continue
+                        return loc
+                    except Exception:
+                        continue
             time.sleep(0.3)
         return None
+
+    def _read_container_recipient(self, container, header_selectors: list[str]) -> tuple[str, list[str]]:
+        texts: list[str] = []
+        hrefs: list[str] = []
+        for sel in header_selectors:
+            loc = container.locator(sel)
+            try:
+                cnt = min(loc.count(), 3)
+            except Exception:
+                continue
+            for idx in range(cnt):
+                item = loc.nth(idx)
+                try:
+                    txt = (item.inner_text(timeout=200) or "").strip()
+                    if txt:
+                        texts.append(txt)
+                    href = item.get_attribute("href") or ""
+                    if href:
+                        hrefs.append(href)
+                except Exception:
+                    continue
+        # Also inspect any profile links inside the container header area
+        try:
+            links = container.locator("header a[href*='/in/'], a.msg-thread__link-to-profile[href*='/in/']")
+            for idx in range(min(links.count(), 4)):
+                href = links.nth(idx).get_attribute("href") or ""
+                if href:
+                    hrefs.append(href)
+        except Exception:
+            pass
+        return " | ".join(texts), hrefs
+
+    def _find_verified_container(self, contact: dict[str, Any], timeout_ms: int = 9000):
+        """Return (container, header_selectors, matched_header_text) for the exact target contact."""
+        assert self._page is not None
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            # 1) Check overlay chat bubbles (most common when clicking Message on a profile)
+            bubbles = self._page.locator(OVERLAY_BUBBLE_SELECTOR)
+            try:
+                b_count = bubbles.count()
+            except Exception:
+                b_count = 0
+
+            for idx in range(b_count - 1, -1, -1):
+                bubble = bubbles.nth(idx)
+                try:
+                    if not bubble.is_visible(timeout=200):
+                        continue
+                except Exception:
+                    continue
+                header_text, header_hrefs = self._read_container_recipient(bubble, OVERLAY_HEADER_NAME_SELECTORS)
+                if _recipient_matches_contact(header_text, header_hrefs, contact):
+                    # Ensure bubble is expanded (not minimized) if composer isn't visible yet
+                    composer = self._find_first_visible_in(bubble, COMPOSER_RELATIVE_SELECTORS, timeout_ms=400)
+                    if composer is None:
+                        hdr = bubble.locator("header").first
+                        try:
+                            if hdr.is_visible(timeout=200):
+                                hdr.click()
+                                time.sleep(0.4)
+                        except Exception:
+                            pass
+                    return bubble, OVERLAY_HEADER_NAME_SELECTORS, header_text
+
+            # 2) Check full-page /messaging/thread/ view
+            if "/messaging/" in (self._page.url or "").lower():
+                threads = self._page.locator(THREAD_CONTAINER_SELECTOR)
+                try:
+                    if threads.count() > 0 and threads.first.is_visible(timeout=200):
+                        thread = threads.first
+                        header_text, header_hrefs = self._read_container_recipient(thread, THREAD_HEADER_NAME_SELECTORS)
+                        if _recipient_matches_contact(header_text, header_hrefs, contact):
+                            return thread, THREAD_HEADER_NAME_SELECTORS, header_text
+                except Exception:
+                    pass
+
+            time.sleep(0.3)
+        return None, [], ""
 
     def _type_multiline_message(self, composer, message: str) -> None:
         assert self._page is not None
@@ -226,64 +456,94 @@ class PlaywrightSender:
 
         url = contact["profile_url"]
         name = contact.get("full_name") or url
+        keep_bubble_open = False
 
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=45000)
             time.sleep(random.uniform(1.8, 3.2))
             self._check_auth_gate()
 
-            msg_btn = self._find_first_visible(MESSAGE_BUTTON_SELECTORS, timeout_ms=9000)
+            # Close any previously opened chat overlay bubbles so we can never reuse another person's thread
+            self._close_open_bubbles()
+            time.sleep(0.3)
+
+            msg_btn = self._find_profile_message_button(contact, timeout_ms=9000)
             if msg_btn is None:
                 return SendResult(
                     status="skipped",
-                    details="No Message button found (may not be a 1st-degree connection or profile restricts DMs).",
+                    details="No Message button found on this profile's main card (may not be a 1st-degree connection or restricts DMs).",
                 )
 
             msg_btn.click()
             time.sleep(random.uniform(1.0, 2.0))
 
-            composer = self._find_first_visible(COMPOSER_SELECTORS, timeout_ms=9000)
+            container, header_selectors, matched_header = self._find_verified_container(contact, timeout_ms=9000)
+            if container is None:
+                shot = self._capture_debug_screenshot(f"unverified_recipient_{name}")
+                return SendResult(
+                    status="failed",
+                    details=(
+                        f"Could not verify the opened chat belongs to {name} (aborted before typing to prevent "
+                        f"wrong-recipient send). Screenshot: {shot or 'unavailable'}"
+                    ),
+                )
+
+            composer = self._find_first_visible_in(container, COMPOSER_RELATIVE_SELECTORS, timeout_ms=6000)
             if composer is None:
                 shot = self._capture_debug_screenshot(f"no_composer_{name}")
                 return SendResult(
                     status="failed",
-                    details=f"Message composer did not open. Screenshot: {shot or 'unavailable'}",
+                    details=f"Message composer did not open for {name}. Screenshot: {shot or 'unavailable'}",
                 )
 
             self._type_multiline_message(composer, message)
             time.sleep(random.uniform(0.6, 1.4))
 
             if self.draft_only:
-                return SendResult(status="drafted", details="Typed into LinkedIn composer (draft-only mode).")
+                keep_bubble_open = True
+                return SendResult(status="drafted", details=f"Typed into verified chat for {name} (draft-only mode).")
 
             if self.confirm_before_send and self.confirm_callback is not None:
                 decision = self.confirm_callback(contact, message)
                 if decision == "draft":
-                    return SendResult(status="drafted", details="Kept as draft in LinkedIn composer.")
+                    keep_bubble_open = True
+                    return SendResult(status="drafted", details=f"Kept as draft in chat for {name}.")
                 if decision == "skip":
                     return SendResult(status="skipped", details="Skipped after review.")
                 if decision == "quit":
                     return SendResult(status="quit", details="Stopped by user during review.")
 
-            send_btn = self._find_first_visible(SEND_BUTTON_SELECTORS, timeout_ms=5000)
+            # Re-verify recipient right before clicking Send in case LinkedIn switched threads
+            header_text_now, header_hrefs_now = self._read_container_recipient(container, header_selectors)
+            if not _recipient_matches_contact(header_text_now, header_hrefs_now, contact):
+                shot = self._capture_debug_screenshot(f"recipient_changed_{name}")
+                return SendResult(
+                    status="failed",
+                    details=(
+                        f"Chat recipient changed before sending (expected {name}, saw '{header_text_now}'). "
+                        f"Aborted send. Screenshot: {shot or 'unavailable'}"
+                    ),
+                )
+
+            send_btn = self._find_first_visible_in(container, SEND_BUTTON_RELATIVE_SELECTORS, timeout_ms=5000)
             if send_btn is None:
                 shot = self._capture_debug_screenshot(f"no_send_btn_{name}")
                 return SendResult(
                     status="failed",
-                    details=f"Send button not found. Screenshot: {shot or 'unavailable'}",
+                    details=f"Send button not found inside {name}'s chat. Screenshot: {shot or 'unavailable'}",
                 )
 
             if send_btn.is_disabled():
                 return SendResult(
                     status="failed",
-                    details="Send button remained disabled after inserting message.",
+                    details=f"Send button remained disabled after inserting message for {name}.",
                 )
 
             send_btn.click()
             time.sleep(random.uniform(1.0, 2.0))
-            return SendResult(status="sent", details=f"Sent via Playwright to {name}.")
+            return SendResult(status="sent", details=f"Sent via Playwright to {name} (verified header: '{matched_header}').")
 
-        except RuntimeError as exc:
+        except _AuthGateError as exc:
             # Auth/checkpoint gates abort the batch cleanly so the user handles them manually
             return SendResult(status="failed", details=str(exc), fatal=True)
         except Exception as exc:
@@ -292,3 +552,9 @@ class PlaywrightSender:
                 status="failed",
                 details=f"{type(exc).__name__}: {exc}. Screenshot: {shot or 'unavailable'}",
             )
+        finally:
+            if not keep_bubble_open and self._page is not None:
+                try:
+                    self._close_open_bubbles()
+                except Exception:
+                    pass
