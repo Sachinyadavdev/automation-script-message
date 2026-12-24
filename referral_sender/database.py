@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = ("pending", "drafted", "sent", "skipped", "failed")
-VALID_CONNECTION_STATUSES = ("pending", "sent", "already_connected", "already_pending", "skipped", "failed")
+VALID_CONNECTION_STATUSES = ("pending", "sent", "accepted", "already_connected", "already_pending", "skipped", "failed")
 
 
 def utc_now_iso() -> str:
@@ -109,6 +109,20 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_conn_req_status ON connection_requests(status);
                 """
             )
+            # Safe forward migration for existing databases
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(connection_requests)").fetchall()
+            }
+            migrations = [
+                ("accepted_at", "ALTER TABLE connection_requests ADD COLUMN accepted_at TEXT"),
+                ("referral_status", "ALTER TABLE connection_requests ADD COLUMN referral_status TEXT NOT NULL DEFAULT 'none'"),
+                ("referral_contact_id", "ALTER TABLE connection_requests ADD COLUMN referral_contact_id INTEGER"),
+                ("referral_sent_at", "ALTER TABLE connection_requests ADD COLUMN referral_sent_at TEXT"),
+            ]
+            for col_name, alter_sql in migrations:
+                if col_name not in existing_cols:
+                    self._conn.execute(alter_sql)
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -591,8 +605,17 @@ class Database:
         params: list[Any] = []
 
         if status and status != "all":
-            clauses.append("status = ?")
-            params.append(status)
+            if status == "referral_sent":
+                clauses.append("referral_status = 'sent'")
+            elif status == "referral_queued":
+                clauses.append("referral_status = 'queued'")
+            elif status == "ready_for_referral":
+                clauses.append("status = 'accepted' AND referral_status = 'none'")
+            elif status == "failed_or_skipped":
+                clauses.append("status IN ('failed', 'skipped')")
+            else:
+                clauses.append("status = ?")
+                params.append(status)
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
@@ -605,13 +628,14 @@ class Database:
             {where_sql}
             ORDER BY
                 CASE status
-                    WHEN 'pending' THEN 0
-                    WHEN 'failed' THEN 1
-                    WHEN 'already_pending' THEN 2
-                    WHEN 'skipped' THEN 3
-                    WHEN 'already_connected' THEN 4
-                    WHEN 'sent' THEN 5
-                    ELSE 6
+                    WHEN 'accepted' THEN 0
+                    WHEN 'pending' THEN 1
+                    WHEN 'failed' THEN 2
+                    WHEN 'sent' THEN 3
+                    WHEN 'already_pending' THEN 4
+                    WHEN 'skipped' THEN 5
+                    WHEN 'already_connected' THEN 6
+                    ELSE 7
                 END,
                 id ASC
             LIMIT ? OFFSET ?
@@ -625,8 +649,17 @@ class Database:
         params: list[Any] = []
 
         if status and status != "all":
-            clauses.append("status = ?")
-            params.append(status)
+            if status == "referral_sent":
+                clauses.append("referral_status = 'sent'")
+            elif status == "referral_queued":
+                clauses.append("referral_status = 'queued'")
+            elif status == "ready_for_referral":
+                clauses.append("status = 'accepted' AND referral_status = 'none'")
+            elif status == "failed_or_skipped":
+                clauses.append("status IN ('failed', 'skipped')")
+            else:
+                clauses.append("status = ?")
+                params.append(status)
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
@@ -652,6 +685,10 @@ class Database:
             "status",
             "last_error",
             "sent_at",
+            "accepted_at",
+            "referral_status",
+            "referral_contact_id",
+            "referral_sent_at",
             "profile_url",
         }
         filtered = {k: v for k, v in updates.items() if k in allowed}
@@ -661,10 +698,13 @@ class Database:
         if "status" in filtered and filtered["status"] not in VALID_CONNECTION_STATUSES:
             raise ValueError(f"Invalid connection request status '{filtered['status']}'.")
 
+        now = utc_now_iso()
         if "status" in filtered and filtered["status"] == "sent" and "sent_at" not in filtered:
-            filtered["sent_at"] = utc_now_iso()
+            filtered["sent_at"] = now
+        if "status" in filtered and filtered["status"] == "accepted" and "accepted_at" not in filtered:
+            filtered["accepted_at"] = now
 
-        filtered["updated_at"] = utc_now_iso()
+        filtered["updated_at"] = now
         set_clause = ", ".join(f"{k} = ?" for k in filtered)
         values = list(filtered.values()) + [req_id]
 
@@ -684,6 +724,7 @@ class Database:
             raise ValueError(f"Invalid connection request status '{status}'.")
         now = utc_now_iso()
         sent_at = now if status == "sent" else None
+        accepted_at = now if status == "accepted" else None
         last_error = details if status == "failed" else ""
 
         with self._lock, self._conn:
@@ -714,10 +755,11 @@ class Database:
                     last_error = ?,
                     attempts = attempts + 1,
                     sent_at = COALESCE(?, sent_at),
+                    accepted_at = COALESCE(?, accepted_at),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (full_name, first_name, last_name, status, note, last_error, sent_at, now, req_id),
+                (full_name, first_name, last_name, status, note, last_error, sent_at, accepted_at, now, req_id),
             )
             self._conn.execute(
                 """
@@ -739,7 +781,7 @@ class Database:
             if from_status == "all_non_sent":
                 cur = self._conn.execute(
                     "UPDATE connection_requests SET status = 'pending', last_error = '', updated_at = ? "
-                    "WHERE status NOT IN ('sent', 'already_connected', 'already_pending')",
+                    "WHERE status NOT IN ('sent', 'accepted', 'already_connected', 'already_pending')",
                     (now,),
                 )
             else:
@@ -753,10 +795,116 @@ class Database:
     def count_connections_sent_today(self) -> int:
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         row = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE status = 'sent' AND sent_at LIKE ?",
+            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE sent_at LIKE ?",
             (f"{today_prefix}%",),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def sync_connection_analytics(self, detect_accepted_from_contacts: bool = False) -> dict[str, int]:
+        """Keep connection_requests referral status synced with the contacts Outreach Queue."""
+        now = utc_now_iso()
+        accepted_detected = 0
+        referrals_synced = 0
+
+        with self._lock, self._conn:
+            if detect_accepted_from_contacts:
+                rows = self._conn.execute(
+                    """
+                    SELECT cr.id
+                    FROM connection_requests cr
+                    INNER JOIN contacts c ON c.profile_url = cr.profile_url
+                    WHERE cr.status IN ('sent', 'already_pending')
+                    """
+                ).fetchall()
+                for row in rows:
+                    self._conn.execute(
+                        """
+                        UPDATE connection_requests SET
+                            status = 'accepted',
+                            accepted_at = COALESCE(accepted_at, ?),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, now, row["id"]),
+                    )
+                    accepted_detected += 1
+
+            ref_rows = self._conn.execute(
+                """
+                SELECT cr.id, c.id AS contact_id, c.sent_at AS contact_sent_at
+                FROM connection_requests cr
+                INNER JOIN contacts c ON (c.id = cr.referral_contact_id OR c.profile_url = cr.profile_url)
+                WHERE c.status = 'sent' AND cr.referral_status != 'sent'
+                """
+            ).fetchall()
+            for row in ref_rows:
+                self._conn.execute(
+                    """
+                    UPDATE connection_requests SET
+                        referral_status = 'sent',
+                        referral_contact_id = ?,
+                        referral_sent_at = COALESCE(?, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (row["contact_id"], row["contact_sent_at"], now, now, row["id"]),
+                )
+                referrals_synced += 1
+
+        return {"accepted_detected": accepted_detected, "referrals_synced": referrals_synced}
+
+    def queue_connection_for_referral(self, req_id: int) -> dict[str, Any]:
+        """Add a new connection into the Outreach Queue (contacts) and link it for separate analytics."""
+        req = self.get_connection_request(req_id)
+        if req is None:
+            raise ValueError("Connection request not found.")
+
+        outcome, contact_id = self.upsert_contact(
+            {
+                "profile_url": req["profile_url"],
+                "first_name": req["first_name"],
+                "last_name": req["last_name"],
+                "full_name": req["full_name"],
+                "company": req["company"],
+                "position": req["position"],
+                "extra_json": json.dumps({"source": "new_connection"}, ensure_ascii=False),
+            },
+            overwrite_sent=False,
+        )
+        contact = self.get_contact(contact_id)
+        ref_status = "sent" if (contact and contact["status"] == "sent") else "queued"
+        ref_sent_at = contact["sent_at"] if (contact and ref_status == "sent") else None
+        now = utc_now_iso()
+        new_status = "accepted" if req["status"] in ("sent", "already_pending") else req["status"]
+
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE connection_requests SET
+                    status = ?,
+                    accepted_at = CASE WHEN ? = 'accepted' THEN COALESCE(accepted_at, ?) ELSE accepted_at END,
+                    referral_status = ?,
+                    referral_contact_id = ?,
+                    referral_sent_at = COALESCE(?, referral_sent_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, new_status, now, ref_status, contact_id, ref_sent_at, now, req_id),
+            )
+        return {
+            "request": self.get_connection_request(req_id),
+            "contact_outcome": outcome,
+            "contact_id": contact_id,
+        }
+
+    def queue_accepted_for_referral(self) -> int:
+        """Queue every accepted new connection that has not yet been queued for a referral DM."""
+        rows = self._conn.execute(
+            "SELECT id FROM connection_requests WHERE status = 'accepted' AND referral_status = 'none' ORDER BY id ASC"
+        ).fetchall()
+        for row in rows:
+            self.queue_connection_for_referral(int(row["id"]))
+        return len(rows)
 
     def get_connection_stats(self) -> dict[str, Any]:
         counts = {s: 0 for s in VALID_CONNECTION_STATUSES}
@@ -771,4 +919,72 @@ class Database:
             "total": total,
             **counts,
             "sent_today": self.count_connections_sent_today(),
+        }
+
+    def get_connection_analytics(self, daily_limit: int = 15, days: int = 7) -> dict[str, Any]:
+        """Return separate analytics specifically for newly discovered/invited connections."""
+        from datetime import timedelta
+
+        self.sync_connection_analytics(detect_accepted_from_contacts=False)
+        stats = self.get_connection_stats()
+
+        ref_rows = self._conn.execute(
+            "SELECT referral_status, COUNT(*) AS cnt FROM connection_requests GROUP BY referral_status"
+        ).fetchall()
+        ref_counts = {"none": 0, "queued": 0, "sent": 0}
+        for r in ref_rows:
+            ref_counts[r["referral_status"]] = int(r["cnt"])
+
+        total_invited = stats["sent"] + stats["accepted"]
+        ready_row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE status = 'accepted' AND referral_status = 'none'"
+        ).fetchone()
+        ready_for_referral = int(ready_row["cnt"]) if ready_row else 0
+
+        acceptance_rate = round((stats["accepted"] / total_invited) * 100, 1) if total_invited > 0 else 0.0
+        referral_rate = round((ref_counts["sent"] / stats["accepted"]) * 100, 1) if stats["accepted"] > 0 else 0.0
+        quota_pct = round(min(100.0, (stats["sent_today"] / daily_limit) * 100), 1) if daily_limit > 0 else 0.0
+
+        today = datetime.now(timezone.utc).date()
+        day_buckets: dict[str, dict[str, Any]] = {}
+        for offset in range(days - 1, -1, -1):
+            d = today - timedelta(days=offset)
+            key = d.strftime("%Y-%m-%d")
+            day_buckets[key] = {
+                "date": key,
+                "label": d.strftime("%b %d"),
+                "invites_sent": 0,
+                "accepted": 0,
+                "referrals_sent": 0,
+            }
+
+        for r in self._conn.execute("SELECT sent_at FROM connection_requests WHERE sent_at IS NOT NULL").fetchall():
+            key = str(r["sent_at"])[:10]
+            if key in day_buckets:
+                day_buckets[key]["invites_sent"] += 1
+
+        for r in self._conn.execute("SELECT accepted_at FROM connection_requests WHERE accepted_at IS NOT NULL").fetchall():
+            key = str(r["accepted_at"])[:10]
+            if key in day_buckets:
+                day_buckets[key]["accepted"] += 1
+
+        for r in self._conn.execute(
+            "SELECT referral_sent_at FROM connection_requests WHERE referral_sent_at IS NOT NULL"
+        ).fetchall():
+            key = str(r["referral_sent_at"])[:10]
+            if key in day_buckets:
+                day_buckets[key]["referrals_sent"] += 1
+
+        return {
+            **stats,
+            "total_invited": total_invited,
+            "referral_queued": ref_counts["queued"],
+            "referral_sent": ref_counts["sent"],
+            "ready_for_referral": ready_for_referral,
+            "failed_or_skipped": stats["failed"] + stats["skipped"],
+            "acceptance_rate": acceptance_rate,
+            "referral_rate": referral_rate,
+            "daily_limit": daily_limit,
+            "quota_pct": quota_pct,
+            "daily_series": list(day_buckets.values()),
         }

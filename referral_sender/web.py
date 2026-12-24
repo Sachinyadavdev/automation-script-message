@@ -33,6 +33,7 @@ MAX_REQUEST_BYTES = 15 * 1024 * 1024
 CONTACT_ID_RE = re.compile(r"^/api/contacts/(\d+)$")
 CONTACT_ACTION_RE = re.compile(r"^/api/contacts/(\d+)/(preview|copy|open)$")
 CONNECTION_ID_RE = re.compile(r"^/api/connections/(\d+)$")
+CONNECTION_QUEUE_REF_RE = re.compile(r"^/api/connections/(\d+)/queue-referral$")
 
 
 class RunController:
@@ -338,6 +339,9 @@ def _connection_requests_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
         "profile_url",
         "note",
         "status",
+        "accepted_at",
+        "referral_status",
+        "referral_sent_at",
         "attempts",
         "sent_at",
         "last_error",
@@ -487,6 +491,7 @@ def _make_handler(ctx: AppContext):
                         page = total_pages
                         offset = (page - 1) * page_size
 
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
                     items = ctx.db.list_connection_requests(
                         status=status_filter,
                         search=search,
@@ -496,13 +501,19 @@ def _make_handler(ctx: AppContext):
                     self._send_json(
                         {
                             "requests": items,
-                            "stats": ctx.db.get_connection_stats(),
+                            "stats": analytics,
+                            "analytics": analytics,
                             "total": total_matching,
                             "page": page,
                             "page_size": page_size,
                             "total_pages": total_pages,
                         }
                     )
+                    return
+
+                if path == "/api/connections/analytics":
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
+                    self._send_json({"analytics": analytics})
                     return
 
                 if path == "/api/connections/export":
@@ -808,6 +819,26 @@ def _make_handler(ctx: AppContext):
                     self._send_json(status)
                     return
 
+                if path == "/api/connections/queue-accepted":
+                    queued = ctx.db.queue_accepted_for_referral()
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
+                    self._send_json({"queued": queued, "analytics": analytics, "stats": analytics})
+                    return
+
+                if path == "/api/connections/sync":
+                    synced = ctx.db.sync_connection_analytics(detect_accepted_from_contacts=True)
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
+                    self._send_json({"synced": synced, "analytics": analytics, "stats": analytics})
+                    return
+
+                queue_ref_match = CONNECTION_QUEUE_REF_RE.match(path)
+                if queue_ref_match:
+                    rid = int(queue_ref_match.group(1))
+                    result = ctx.db.queue_connection_for_referral(rid)
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
+                    self._send_json({**result, "analytics": analytics, "stats": analytics})
+                    return
+
                 if path == "/api/connections/discover":
                     body = self._read_json()
                     status = ctx.runner.start_discovery_run(
@@ -901,7 +932,7 @@ def _make_handler(ctx: AppContext):
                     body = self._read_json()
                     if "profile_url" in body:
                         body["profile_url"] = normalize_linkedin_url(body["profile_url"])
-                    if body.get("status") in ("sent", "already_connected", "already_pending", "skipped"):
+                    if body.get("status") in ("sent", "accepted", "already_connected", "already_pending", "skipped"):
                         updated = ctx.db.record_connection_outcome(
                             rid,
                             status=body["status"],
@@ -913,7 +944,8 @@ def _make_handler(ctx: AppContext):
                     if updated is None:
                         self._send_error_json("Connection request not found", status=HTTPStatus.NOT_FOUND)
                         return
-                    self._send_json({"request": updated, "stats": ctx.db.get_connection_stats()})
+                    analytics = ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit)
+                    self._send_json({"request": updated, "stats": analytics, "analytics": analytics})
                 except ValueError as exc:
                     self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
                 except Exception as exc:

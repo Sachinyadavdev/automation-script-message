@@ -142,6 +142,33 @@ class TestConnectionRequests(unittest.TestCase):
         self.assertEqual(summary["inserted"], 1)
         self.assertEqual(self.db.count_connection_requests(), 1)
 
+    def test_separate_analytics_and_referral_sync(self):
+        _, rid = self.db.upsert_connection_request({
+            "profile_url": "https://www.linkedin.com/in/new-accept/",
+            "first_name": "Neha",
+            "last_name": "Kapoor",
+            "company": "FinTechX",
+        })
+        self.db.record_connection_outcome(rid, status="sent", details="Invite sent")
+        self.db.update_connection_request(rid, {"status": "accepted"})
+
+        queued = self.db.queue_connection_for_referral(rid)
+        self.assertEqual(queued["request"]["referral_status"], "queued")
+        cid = queued["contact_id"]
+
+        # Simulate sending the referral DM from the Outreach Queue
+        self.db.record_send_outcome(cid, status="sent", mode="playwright", rendered_message="Hi Neha!")
+
+        analytics = self.db.get_connection_analytics(daily_limit=15, days=7)
+        self.assertEqual(analytics["total_invited"], 1)
+        self.assertEqual(analytics["accepted"], 1)
+        self.assertEqual(analytics["referral_sent"], 1)
+        self.assertEqual(analytics["acceptance_rate"], 100.0)
+        self.assertEqual(analytics["referral_rate"], 100.0)
+        self.assertEqual(len(analytics["daily_series"]), 7)
+        self.assertEqual(analytics["daily_series"][-1]["invites_sent"], 1)
+        self.assertEqual(analytics["daily_series"][-1]["referrals_sent"], 1)
+
 
 class TestConnectionRequestsAPI(unittest.TestCase):
     def setUp(self):

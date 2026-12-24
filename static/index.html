@@ -127,15 +127,79 @@
 
     <!-- TAB 1.5: CONNECTION REQUESTS -->
     <main class="tab-panel" id="panel-connect">
-      <div class="conn-stats-row">
-        <span class="pill pill-muted" id="conn-stat-total">Total: 0</span>
-        <span class="pill pill-blue" id="conn-stat-pending">Pending: 0</span>
-        <span class="pill pill-green" id="conn-stat-sent">Sent: 0</span>
-        <span class="pill pill-info" id="conn-stat-connected">Already Connected: 0</span>
-        <span class="pill pill-amber" id="conn-stat-already-pending">Already Pending: 0</span>
-        <span class="pill pill-red" id="conn-stat-failed">Failed: 0</span>
-        <span class="pill pill-info" id="conn-quota-pill">Today: 0 / 15</span>
+      <div class="stats-grid conn-kpi-grid" id="conn-kpi-grid">
+        <button class="stat-card conn-stat-card active" data-conn-filter="all">
+          <span class="stat-label">Total Tracked</span>
+          <span class="stat-value" id="conn-stat-total">0</span>
+        </button>
+        <button class="stat-card conn-stat-card" data-conn-filter="pending">
+          <span class="stat-label">Pending Invite</span>
+          <span class="stat-value accent-blue" id="conn-stat-pending">0</span>
+        </button>
+        <button class="stat-card conn-stat-card" data-conn-filter="sent">
+          <span class="stat-label">Invites Sent</span>
+          <span class="stat-value accent-amber" id="conn-stat-sent">0</span>
+        </button>
+        <button class="stat-card conn-stat-card" data-conn-filter="accepted">
+          <span class="stat-label">Accepted (New)</span>
+          <span class="stat-value accent-green" id="conn-stat-accepted">0</span>
+        </button>
+        <button class="stat-card conn-stat-card" data-conn-filter="referral_sent">
+          <span class="stat-label">Referral Sent</span>
+          <span class="stat-value accent-blue" id="conn-stat-ref-sent">0</span>
+        </button>
+        <button class="stat-card conn-stat-card" data-conn-filter="failed_or_skipped">
+          <span class="stat-label">Failed / Skipped</span>
+          <span class="stat-value accent-red" id="conn-stat-failed">0</span>
+        </button>
       </div>
+
+      <section class="analytics-grid">
+        <div class="card analytics-card">
+          <div class="analytics-header">
+            <div>
+              <h3>New Connection Funnel</h3>
+              <p class="muted">Tracked separately from your imported <code>Connections.csv</code> list.</p>
+            </div>
+            <span class="pill pill-info" id="conn-quota-pill">Today: 0 / 15</span>
+          </div>
+          <div class="funnel-list">
+            <div class="funnel-row">
+              <div class="funnel-meta"><span>Invites Sent</span><strong id="funnel-invited-label">0</strong></div>
+              <div class="progress-track"><div class="progress-fill fill-blue" id="funnel-invited-bar" style="width:0%"></div></div>
+            </div>
+            <div class="funnel-row">
+              <div class="funnel-meta"><span>Accepted</span><strong id="funnel-accepted-label">0 (0%)</strong></div>
+              <div class="progress-track"><div class="progress-fill fill-green" id="funnel-accepted-bar" style="width:0%"></div></div>
+            </div>
+            <div class="funnel-row">
+              <div class="funnel-meta"><span>Referral Sent</span><strong id="funnel-referral-label">0 (0%)</strong></div>
+              <div class="progress-track"><div class="progress-fill fill-teal" id="funnel-referral-bar" style="width:0%"></div></div>
+            </div>
+            <div class="funnel-row">
+              <div class="funnel-meta"><span>Daily Invite Quota</span><strong id="funnel-quota-label">0%</strong></div>
+              <div class="progress-track"><div class="progress-fill fill-amber" id="funnel-quota-bar" style="width:0%"></div></div>
+            </div>
+          </div>
+          <div class="analytics-footer-pills">
+            <span class="pill pill-info" id="conn-stat-connected">Already Connected: 0</span>
+            <span class="pill pill-amber" id="conn-stat-already-pending">Already Pending: 0</span>
+            <span class="pill pill-muted" id="conn-stat-ref-queued">Referral Queued: 0</span>
+            <span class="pill pill-green" id="conn-stat-ready-ref">Ready for Referral: 0</span>
+          </div>
+        </div>
+
+        <div class="card analytics-card">
+          <div class="analytics-header">
+            <div>
+              <h3>Last 7 Days Activity</h3>
+              <p class="muted">Connection invites sent per day (UTC).</p>
+            </div>
+            <button id="btn-sync-accepted" class="btn btn-secondary btn-sm" title="Detect accepted connections from Connections.csv and sync referral status">Sync Accepted</button>
+          </div>
+          <div class="bar-chart" id="conn-daily-chart"></div>
+        </div>
+      </section>
 
       <section class="card" style="margin-bottom:12px;padding:14px 16px;">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
@@ -156,12 +220,17 @@
           <input id="conn-search-input" type="search" class="input search-input" placeholder="Search name, company, URL…" />
           <select id="conn-status-filter" class="input select-sm">
             <option value="all">All statuses</option>
-            <option value="pending">Pending</option>
-            <option value="sent">Sent</option>
+            <option value="pending">Pending invite</option>
+            <option value="sent">Invites sent</option>
+            <option value="accepted">Accepted (new)</option>
+            <option value="ready_for_referral">Ready for referral</option>
+            <option value="referral_queued">Referral queued</option>
+            <option value="referral_sent">Referral sent</option>
             <option value="already_connected">Already connected</option>
             <option value="already_pending">Already pending</option>
-            <option value="skipped">Skipped</option>
-            <option value="failed">Failed</option>
+            <option value="failed_or_skipped">Failed / Skipped</option>
+            <option value="skipped">Skipped only</option>
+            <option value="failed">Failed only</option>
           </select>
           <button id="btn-discover-conn" class="btn btn-secondary">Auto-Scroll &amp; Scrape</button>
           <button id="btn-add-conn" class="btn btn-secondary">+ Add Profile URL(s)</button>
@@ -174,6 +243,7 @@
           <a href="/api/connections/export" class="btn btn-secondary">Export Log CSV</a>
         </div>
         <div class="toolbar-right">
+          <button id="btn-queue-accepted" class="btn btn-secondary">Queue Accepted for Referral</button>
           <button id="btn-start-connect" class="btn btn-primary">Send Connection Requests</button>
         </div>
       </div>
@@ -184,13 +254,13 @@
             <tr>
               <th>Profile</th>
               <th>Company / Title</th>
-              <th>Note</th>
-              <th>Status</th>
+              <th>Connection Status</th>
+              <th>Referral</th>
               <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody id="conn-tbody">
-            <tr><td colspan="5" class="empty-state">No target profiles added yet. Click <strong>+ Add Profile URL(s)</strong> or import a CSV/XLSX.</td></tr>
+            <tr><td colspan="5" class="empty-state">No target profiles added yet. Click <strong>Auto-Scroll &amp; Scrape</strong> or <strong>+ Add Profile URL(s)</strong>.</td></tr>
           </tbody>
         </table>
       </div>

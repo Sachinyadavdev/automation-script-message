@@ -554,6 +554,118 @@ body {
   margin-bottom: 12px;
 }
 
+.analytics-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.analytics-card {
+  padding: 16px 18px;
+}
+.analytics-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.analytics-header h3 {
+  margin: 0 0 2px;
+  font-size: 15px;
+}
+.analytics-header p {
+  margin: 0;
+}
+
+.funnel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.funnel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.funnel-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: #334155;
+}
+.progress-track {
+  height: 8px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.fill-blue { background: var(--primary); }
+.fill-green { background: var(--green); }
+.fill-teal { background: #0d9488; }
+.fill-amber { background: var(--amber); }
+
+.analytics-footer-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.bar-chart {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  align-items: end;
+  gap: 8px;
+  height: 150px;
+  padding-top: 18px;
+}
+.bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.bar-count {
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  min-height: 14px;
+}
+.bar-track {
+  width: 100%;
+  max-width: 34px;
+  height: 95px;
+  background: #f1f5f9;
+  border-radius: 6px;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+.bar-fill {
+  width: 100%;
+  background: linear-gradient(180deg, #0a66c2 0%, #3b82f6 100%);
+  border-radius: 6px 6px 0 0;
+  min-height: 0;
+  transition: height 0.25s ease;
+}
+.bar-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+@media (max-width: 980px) {
+  .analytics-grid { grid-template-columns: 1fr; }
+}
+
 /* Modals */
 .modal-backdrop {
   position: fixed;

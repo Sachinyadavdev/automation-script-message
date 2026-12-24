@@ -61,6 +61,7 @@
       pending: "pill-blue",
       drafted: "pill-amber",
       sent: "pill-green",
+      accepted: "pill-green",
       already_connected: "pill-info",
       already_pending: "pill-amber",
       skipped: "pill-muted",
@@ -103,7 +104,7 @@
     document.getElementById("quota-pill").textContent =
       `Today: ${s.sent_today ?? 0} / ${limit > 0 ? limit : "∞"}`;
 
-    document.querySelectorAll(".stat-card").forEach((c) => {
+    document.querySelectorAll(".stat-card[data-filter]").forEach((c) => {
       c.classList.toggle("active", c.dataset.filter === state.filterStatus);
     });
   }
@@ -387,45 +388,136 @@
   }
 
   function renderConnectionStats() {
-    const s = state.connStats || {};
-    const limit = state.config.connection_daily_limit || 0;
-    document.getElementById("conn-stat-total").textContent = `Total: ${s.total ?? 0}`;
-    document.getElementById("conn-stat-pending").textContent = `Pending: ${s.pending ?? 0}`;
-    document.getElementById("conn-stat-sent").textContent = `Sent: ${s.sent ?? 0}`;
-    document.getElementById("conn-stat-connected").textContent = `Already Connected: ${s.already_connected ?? 0}`;
-    document.getElementById("conn-stat-already-pending").textContent = `Already Pending: ${s.already_pending ?? 0}`;
-    document.getElementById("conn-stat-failed").textContent = `Failed: ${s.failed ?? 0}`;
+    const a = state.connStats || {};
+    const limit = a.daily_limit ?? (state.config.connection_daily_limit || 0);
+    const total = a.total ?? 0;
+    const totalInvited = a.total_invited ?? ((a.sent ?? 0) + (a.accepted ?? 0));
+    const accepted = a.accepted ?? 0;
+    const refSent = a.referral_sent ?? 0;
+    const refQueued = a.referral_queued ?? 0;
+    const readyRef = a.ready_for_referral ?? 0;
+    const failedSkipped = a.failed_or_skipped ?? ((a.failed ?? 0) + (a.skipped ?? 0));
+    const sentToday = a.sent_today ?? 0;
+
+    document.getElementById("conn-stat-total").textContent = total;
+    document.getElementById("conn-stat-pending").textContent = a.pending ?? 0;
+    document.getElementById("conn-stat-sent").textContent = a.sent ?? 0;
+    document.getElementById("conn-stat-accepted").textContent = accepted;
+    document.getElementById("conn-stat-ref-sent").textContent = refSent;
+    document.getElementById("conn-stat-failed").textContent = failedSkipped;
+
     document.getElementById("conn-quota-pill").textContent =
-      `Today: ${s.sent_today ?? 0} / ${limit > 0 ? limit : "∞"}`;
+      `Today: ${sentToday} / ${limit > 0 ? limit : "∞"}`;
+    document.getElementById("conn-stat-connected").textContent = `Already Connected: ${a.already_connected ?? 0}`;
+    document.getElementById("conn-stat-already-pending").textContent = `Already Pending: ${a.already_pending ?? 0}`;
+    document.getElementById("conn-stat-ref-queued").textContent = `Referral Queued: ${refQueued}`;
+    document.getElementById("conn-stat-ready-ref").textContent = `Ready for Referral: ${readyRef}`;
+
+    // Funnel bars
+    const invitedPct = total > 0 ? Math.min(100, (totalInvited / total) * 100) : 0;
+    const acceptPct = a.acceptance_rate ?? 0;
+    const refPct = a.referral_rate ?? 0;
+    const quotaPct = a.quota_pct ?? (limit > 0 ? Math.min(100, (sentToday / limit) * 100) : 0);
+
+    document.getElementById("funnel-invited-label").textContent = `${totalInvited} / ${total}`;
+    document.getElementById("funnel-invited-bar").style.width = `${invitedPct.toFixed(1)}%`;
+    document.getElementById("funnel-accepted-label").textContent = `${accepted} (${acceptPct}% accept rate)`;
+    document.getElementById("funnel-accepted-bar").style.width = `${Math.min(100, acceptPct).toFixed(1)}%`;
+    document.getElementById("funnel-referral-label").textContent = `${refSent} (${refPct}% of accepted)`;
+    document.getElementById("funnel-referral-bar").style.width = `${Math.min(100, refPct).toFixed(1)}%`;
+    document.getElementById("funnel-quota-label").textContent =
+      limit > 0 ? `${sentToday} / ${limit} (${quotaPct}%)` : `${sentToday} sent today`;
+    document.getElementById("funnel-quota-bar").style.width = `${Math.min(100, quotaPct).toFixed(1)}%`;
+
+    // Highlight active KPI card
+    document.querySelectorAll(".conn-stat-card").forEach((card) => {
+      card.classList.toggle("active", card.dataset.connFilter === state.connFilterStatus);
+    });
+
+    // Update queue-accepted button label
+    const btnQueueAll = document.getElementById("btn-queue-accepted");
+    if (btnQueueAll) {
+      btnQueueAll.textContent =
+        readyRef > 0 ? `Queue Accepted for Referral (${readyRef})` : "Queue Accepted for Referral";
+    }
+
+    // Last 7 days bar chart
+    const chartEl = document.getElementById("conn-daily-chart");
+    if (chartEl) {
+      const series = a.daily_series || [];
+      const maxVal = Math.max(1, ...series.map((d) => d.invites_sent || 0));
+      chartEl.innerHTML = series
+        .map((d) => {
+          const val = d.invites_sent || 0;
+          const heightPct = val > 0 ? Math.max(6, (val / maxVal) * 100) : 0;
+          const tip = `${d.label}: ${val} invite(s), ${d.accepted || 0} accepted, ${d.referrals_sent || 0} referral(s)`;
+          return `
+            <div class="bar-col" title="${esc(tip)}">
+              <span class="bar-count">${val > 0 ? val : ""}</span>
+              <div class="bar-track">
+                <div class="bar-fill" style="height:${heightPct.toFixed(1)}%"></div>
+              </div>
+              <span class="bar-label">${esc(d.label)}</span>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  function referralBadge(req) {
+    if (req.referral_status === "sent") {
+      return `<span class="pill pill-green">referral sent</span>`;
+    }
+    if (req.referral_status === "queued") {
+      return `<span class="pill pill-blue">queued in outreach</span>`;
+    }
+    if (req.status === "accepted") {
+      return `<span class="pill pill-amber">ready for referral</span>`;
+    }
+    return `<span class="muted">—</span>`;
   }
 
   function renderConnectionRequests() {
     const tbody = document.getElementById("conn-tbody");
     if (!state.connRequests.length) {
-      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No target profiles match this view. Click <strong>+ Add Profile URL(s)</strong> or import a CSV/XLSX.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No target profiles match this view. Click <strong>Auto-Scroll &amp; Scrape</strong> or <strong>+ Add Profile URL(s)</strong>.</td></tr>`;
     } else {
       tbody.innerHTML = state.connRequests
         .map((r) => {
           const titleLine = [r.position, r.company].filter(Boolean).join(" @ ") || "—";
           const errHtml = r.last_error ? `<div class="error-note">${esc(r.last_error)}</div>` : "";
-          const notePreview = r.note
-            ? `${esc(r.note.slice(0, 72))}${r.note.length > 72 ? "…" : ""}`
-            : `<span class="muted">—</span>`;
+          const noteLine = r.note ? `<div class="muted" title="${esc(r.note)}">Note: ${esc(r.note.slice(0, 48))}${r.note.length > 48 ? "…" : ""}</div>` : "";
+          const dateLine = r.accepted_at
+            ? `<div class="muted" style="margin-top:4px;">Accepted ${esc(r.accepted_at.slice(0, 10))}</div>`
+            : r.sent_at
+              ? `<div class="muted" style="margin-top:4px;">Invited ${esc(r.sent_at.slice(0, 10))}</div>`
+              : "";
+          const canMarkAccepted = r.status === "sent" || r.status === "already_pending";
+          const canQueueRef =
+            (r.status === "accepted" || r.status === "already_connected") && r.referral_status === "none";
+
           return `
             <tr data-conn-id="${r.id}">
               <td>
                 <div class="contact-name">${esc(r.full_name || "Profile URL")}</div>
                 <a class="contact-link" href="${esc(r.profile_url)}" target="_blank" rel="noopener">${esc(r.profile_url)}</a>
               </td>
-              <td>${esc(titleLine)}</td>
-              <td>${notePreview}${errHtml}</td>
+              <td>${esc(titleLine)}${noteLine}</td>
               <td>
                 ${statusPill(r.status)}
-                ${r.sent_at ? `<div class="muted" style="margin-top:4px;">${esc(r.sent_at.slice(0, 10))}</div>` : ""}
+                ${dateLine}
+                ${errHtml}
+              </td>
+              <td>
+                ${referralBadge(r)}
+                ${r.referral_sent_at ? `<div class="muted" style="margin-top:4px;">${esc(r.referral_sent_at.slice(0, 10))}</div>` : ""}
               </td>
               <td class="col-actions">
                 <div class="row-actions">
-                  ${r.status !== "sent" ? `<button class="btn btn-secondary btn-sm" data-conn-act="sent" data-id="${r.id}">Mark Sent</button>` : ""}
+                  ${canMarkAccepted ? `<button class="btn btn-primary btn-sm" data-conn-act="accepted" data-id="${r.id}">Accepted</button>` : ""}
+                  ${canQueueRef ? `<button class="btn btn-primary btn-sm" data-conn-act="queue_ref" data-id="${r.id}">Queue Referral</button>` : ""}
+                  ${r.status === "pending" ? `<button class="btn btn-secondary btn-sm" data-conn-act="sent" data-id="${r.id}">Mark Sent</button>` : ""}
                   ${r.status === "pending" ? `<button class="btn btn-ghost btn-sm" data-conn-act="skip" data-id="${r.id}">Skip</button>` : ""}
                   <button class="btn btn-ghost btn-sm" data-conn-act="delete" data-id="${r.id}" title="Delete">×</button>
                 </div>
@@ -459,7 +551,7 @@
         `&page=${state.connPage}&page_size=${state.connPageSize}`
     );
     state.connRequests = res.requests || [];
-    state.connStats = res.stats || {};
+    state.connStats = res.analytics || res.stats || {};
     state.connTotal = res.total ?? state.connRequests.length;
     state.connPage = res.page ?? 1;
     state.connTotalPages = res.total_pages ?? 1;
@@ -573,8 +665,8 @@
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
-    // Stat filter cards
-    document.querySelectorAll(".stat-card").forEach((card) => {
+    // Stat filter cards (Outreach Queue only)
+    document.querySelectorAll(".stat-card[data-filter]").forEach((card) => {
       card.addEventListener("click", () => {
         state.filterStatus = card.dataset.filter;
         state.page = 1;
@@ -1013,13 +1105,59 @@
       }
     });
 
+    document.querySelectorAll(".conn-stat-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        state.connFilterStatus = card.dataset.connFilter;
+        state.connPage = 1;
+        document.getElementById("conn-status-filter").value = state.connFilterStatus;
+        loadConnectionRequests();
+      });
+    });
+
+    document.getElementById("btn-sync-accepted").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/connections/sync", { method: "POST", body: "{}" });
+        const s = res.synced || {};
+        toast(`Synced: ${s.accepted_detected ?? 0} newly accepted, ${s.referrals_synced ?? 0} referral(s) sent.`, "success");
+        await loadConnectionRequests();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-queue-accepted").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/connections/queue-accepted", { method: "POST", body: "{}" });
+        toast(
+          res.queued > 0
+            ? `Queued ${res.queued} accepted connection(s) in Outreach Queue for referral messages!`
+            : "No accepted connections waiting to be queued.",
+          res.queued > 0 ? "success" : "info"
+        );
+        await loadConnectionRequests();
+        await loadContactsOnly();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     document.getElementById("conn-tbody").addEventListener("click", async (e) => {
       const btn = e.target.closest("button[data-conn-act]");
       if (!btn) return;
       const id = Number(btn.dataset.id);
       const act = btn.dataset.connAct;
       try {
-        if (act === "sent" || act === "skip") {
+        if (act === "queue_ref") {
+          await api(`/api/connections/${id}/queue-referral`, { method: "POST", body: "{}" });
+          toast("Queued in Outreach Queue for job referral message!", "success");
+          await loadContactsOnly();
+        } else if (act === "accepted") {
+          await api(`/api/connections/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: "accepted" }),
+          });
+          toast("Marked accepted! Ready to queue for referral.", "success");
+        } else if (act === "sent" || act === "skip") {
           await api(`/api/connections/${id}`, {
             method: "PATCH",
             body: JSON.stringify({ status: act === "sent" ? "sent" : "skipped" }),
