@@ -27,6 +27,7 @@ from .session_manager import (
     read_session_profile,
     verify_session_live,
 )
+from .sync_service import sync_databases, sync_single_profile
 from .safety import normalize_linkedin_url
 from .senders.assisted import copy_to_clipboard
 from .senders.playwright_connector import ConnectionRequestRunner, DEFAULT_DISCOVERY_URL, DiscoveryRunner
@@ -444,6 +445,8 @@ class AppContext:
             self.insights_db,
             config,
             is_other_runner_busy=lambda: self.runner.running,
+            on_profile_updated=lambda url: sync_single_profile(self.db, self.insights_db, url),
+            on_follow_updated=lambda url, st: self.db.set_follow_by_url(url, st),
         )
         self.session = SessionController(
             config,
@@ -476,6 +479,9 @@ def _contacts_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
         "profile_url",
         "email",
         "status",
+        "is_flagged",
+        "flag_reason",
+        "follow_status",
         "message_source",
         "attempts",
         "sent_at",
@@ -500,6 +506,9 @@ def _connection_requests_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
         "profile_url",
         "note",
         "status",
+        "is_flagged",
+        "flag_reason",
+        "follow_status",
         "accepted_at",
         "referral_status",
         "referral_sent_at",
@@ -586,11 +595,14 @@ def _make_handler(ctx: AppContext):
                 if path == "/api/contacts":
                     status_filter = query.get("status", ["all"])[0]
                     search = query.get("search", [""])[0]
+                    flagged_only = query.get("flagged_only", ["0"])[0] == "1"
                     page = max(1, int(query.get("page", ["1"])[0]))
                     page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
                     offset = (page - 1) * page_size
 
-                    total_matching = ctx.db.count_contacts(status=status_filter, search=search)
+                    total_matching = ctx.db.count_contacts(
+                        status=status_filter, search=search, flagged_only=flagged_only
+                    )
                     total_pages = max(1, (total_matching + page_size - 1) // page_size)
                     if page > total_pages:
                         page = total_pages
@@ -601,6 +613,7 @@ def _make_handler(ctx: AppContext):
                         search=search,
                         limit=page_size,
                         offset=offset,
+                        flagged_only=flagged_only,
                     )
                     tpl = ctx.db.get_active_template()
                     tpl_body = tpl["body"] if tpl else ""
@@ -642,11 +655,14 @@ def _make_handler(ctx: AppContext):
                 if path == "/api/connections":
                     status_filter = query.get("status", ["all"])[0]
                     search = query.get("search", [""])[0]
+                    flagged_only = query.get("flagged_only", ["0"])[0] == "1"
                     page = max(1, int(query.get("page", ["1"])[0]))
                     page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
                     offset = (page - 1) * page_size
 
-                    total_matching = ctx.db.count_connection_requests(status=status_filter, search=search)
+                    total_matching = ctx.db.count_connection_requests(
+                        status=status_filter, search=search, flagged_only=flagged_only
+                    )
                     total_pages = max(1, (total_matching + page_size - 1) // page_size)
                     if page > total_pages:
                         page = total_pages
@@ -658,6 +674,7 @@ def _make_handler(ctx: AppContext):
                         search=search,
                         limit=page_size,
                         offset=offset,
+                        flagged_only=flagged_only,
                     )
                     self._send_json(
                         {
@@ -706,15 +723,18 @@ def _make_handler(ctx: AppContext):
                     search = query.get("search", [""])[0]
                     has_email = query.get("has_email", ["0"])[0] == "1"
                     has_phone = query.get("has_phone", ["0"])[0] == "1"
+                    flagged_only = query.get("flagged_only", ["0"])[0] == "1"
                     page = max(1, int(query.get("page", ["1"])[0]))
                     page_size = min(500, max(1, int(query.get("page_size", ["50"])[0])))
                     offset = (page - 1) * page_size
-                    total = ctx.insights_db.count_people(relation, search, has_email, has_phone)
+                    total = ctx.insights_db.count_people(relation, search, has_email, has_phone, flagged_only)
                     total_pages = max(1, (total + page_size - 1) // page_size)
                     if page > total_pages:
                         page = total_pages
                         offset = (page - 1) * page_size
-                    people = ctx.insights_db.list_people(relation, search, has_email, has_phone, page_size, offset)
+                    people = ctx.insights_db.list_people(
+                        relation, search, has_email, has_phone, page_size, offset, flagged_only
+                    )
                     self._send_json(
                         {
                             "people": people,
@@ -1113,6 +1133,92 @@ def _make_handler(ctx: AppContext):
                         raise ValueError("Provide either 'content_b64' or 'content_text'.")
                     summary = ctx.insights_db.import_bytes(filename, raw, relation_type=relation_type)
                     self._send_json({"summary": summary, "stats": ctx.insights_db.get_stats()})
+                    return
+
+                if path == "/api/profile/flag":
+                    body = self._read_json()
+                    url = normalize_linkedin_url(body.get("profile_url"))
+                    is_flagged = bool(body.get("is_flagged", False))
+                    flag_reason = str(body.get("flag_reason") or "").strip()
+                    n_ref = ctx.db.set_flag_by_url(url, is_flagged, flag_reason)
+                    n_net = ctx.insights_db.set_flag_by_url(url, is_flagged, flag_reason)
+                    self._send_json(
+                        {
+                            "profile_url": url,
+                            "is_flagged": 1 if is_flagged else 0,
+                            "flag_reason": flag_reason if is_flagged else "",
+                            "updated_records": n_ref + n_net,
+                            "stats": ctx.db.get_stats(),
+                            "insights_stats": ctx.insights_db.get_stats(),
+                        }
+                    )
+                    return
+
+                if path == "/api/profile/follow":
+                    body = self._read_json()
+                    if not is_playwright_available():
+                        self._send_error_json(
+                            "Playwright is not installed. Run: pip install playwright && playwright install chromium",
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    url = normalize_linkedin_url(body.get("profile_url"))
+                    full_name = str(body.get("full_name") or "").strip()
+                    result = ctx.insights.follow_single_profile(url, full_name=full_name)
+                    self._send_json(
+                        {
+                            "result": result,
+                            "stats": ctx.db.get_stats(),
+                            "insights_stats": ctx.insights_db.get_stats(),
+                        }
+                    )
+                    return
+
+                if path == "/api/insights/follow-batch":
+                    body = self._read_json()
+                    relation = str(body.get("relation", "all"))
+                    limit = max(1, min(100, int(body.get("limit", 15))))
+                    flagged_only = bool(body.get("flagged_only", False))
+                    candidates = ctx.insights_db.list_people(
+                        relation=relation,
+                        limit=2000,
+                        offset=0,
+                        flagged_only=flagged_only,
+                    )
+                    targets = [
+                        {"profile_url": p["profile_url"], "full_name": p.get("full_name", "")}
+                        for p in candidates
+                        if p.get("follow_status") not in ("followed", "already_following")
+                    ][:limit]
+                    self._send_json(ctx.insights.start_batch_follow(targets))
+                    return
+
+                if path == "/api/sync":
+                    body = self._read_json()
+                    summary = sync_databases(
+                        ctx.db,
+                        ctx.insights_db,
+                        include_new_to_outreach=bool(body.get("include_new_to_outreach", False)),
+                        include_outreach_to_network=bool(body.get("include_outreach_to_network", True)),
+                    )
+                    ctx.db.log_event(
+                        mode="sync",
+                        status="ok",
+                        details=(
+                            f"Synced DBs: outreach updated={summary['outreach_updated']} added={summary['outreach_added']}, "
+                            f"network updated={summary['network_updated']} added={summary['network_added']}, "
+                            f"requests updated={summary['requests_updated']}, accepted={summary['accepted_detected']}, "
+                            f"flags={summary['flags_mirrored']}, follows={summary['follows_mirrored']}."
+                        ),
+                    )
+                    self._send_json(
+                        {
+                            "summary": summary,
+                            "stats": ctx.db.get_stats(),
+                            "analytics": ctx.db.get_connection_analytics(daily_limit=ctx.config.connection_daily_limit),
+                            "insights_stats": ctx.insights_db.get_stats(),
+                        }
+                    )
                     return
 
                 if path == "/api/insights/stop":

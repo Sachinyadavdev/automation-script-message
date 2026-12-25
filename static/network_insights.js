@@ -7,6 +7,7 @@
     search: "",
     hasEmail: false,
     hasPhone: false,
+    flaggedOnly: false,
     page: 1,
     pageSize: 50,
     total: 0,
@@ -15,6 +16,7 @@
     pollTimer: null,
     wasRunning: false,
     activeDetailId: null,
+    activeDetailPerson: null,
   };
 
   function esc(value) {
@@ -102,11 +104,22 @@
             );
           }
 
+          const flagPill = p.is_flagged
+            ? `<span class="pill pill-flag" title="${esc(p.flag_reason || "Flagged")}">⚑ ${esc(p.flag_reason || "Flagged")}</span>`
+            : "";
+          const isFollowing = p.follow_status === "followed" || p.follow_status === "already_following";
+          const followPill = isFollowing
+            ? `<span class="pill pill-info">Following</span>`
+            : p.follow_status === "failed"
+              ? `<span class="pill pill-red">follow failed</span>`
+              : "";
+
           return `
             <tr>
               <td>
                 <div class="contact-name">${esc(p.full_name || "Unnamed")}</div>
                 <a class="contact-link" href="${esc(p.profile_url)}" target="_blank" rel="noopener">Open profile ↗</a>
+                ${flagPill || followPill ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${flagPill}${followPill}</div>` : ""}
               </td>
               <td>${typePill}</td>
               <td>
@@ -117,6 +130,8 @@
               <td style="font-size:12.5px;">${contactLines.join("")}</td>
               <td class="col-actions">
                 <div class="row-actions">
+                  ${!isFollowing ? `<button class="btn btn-secondary btn-sm" data-ni-act="follow" data-id="${p.id}">Follow</button>` : ""}
+                  <button class="btn btn-secondary btn-sm${p.is_flagged ? " btn-flagged" : ""}" data-ni-act="flag" data-id="${p.id}">${p.is_flagged ? "⚑ Flagged" : "Flag"}</button>
                   <button class="btn btn-secondary btn-sm" data-ni-act="view" data-id="${p.id}">Details</button>
                   <button class="btn btn-ghost btn-sm" data-ni-act="delete" data-id="${p.id}" title="Remove">×</button>
                 </div>
@@ -203,6 +218,7 @@
       `&search=${encodeURIComponent(ni.search)}` +
       `&has_email=${ni.hasEmail ? "1" : "0"}` +
       `&has_phone=${ni.hasPhone ? "1" : "0"}` +
+      `&flagged_only=${ni.flaggedOnly ? "1" : "0"}` +
       `&page=${ni.page}&page_size=${ni.pageSize}`;
     const res = await api(`/api/insights/people?${qs}`);
     ni.people = res.people || [];
@@ -221,10 +237,27 @@
 
   function openDetailModal(person) {
     ni.activeDetailId = person.id;
+    ni.activeDetailPerson = person;
     document.getElementById("ni-detail-title").textContent = person.full_name || "Contact Details";
     document.getElementById("ni-detail-sub").textContent = `${person.relation_type} • ${person.designation || "No headline"}`;
     document.getElementById("ni-detail-link").href = person.profile_url;
 
+    const flagBtn = document.getElementById("btn-ni-detail-flag");
+    if (flagBtn) {
+      flagBtn.textContent = person.is_flagged ? "⚑ Flagged" : "Flag";
+      flagBtn.classList.toggle("btn-flagged", Boolean(person.is_flagged));
+    }
+    const followBtn = document.getElementById("btn-ni-detail-follow");
+    const isFollowing = person.follow_status === "followed" || person.follow_status === "already_following";
+    if (followBtn) {
+      followBtn.textContent = isFollowing ? "Following" : "Follow";
+      followBtn.disabled = isFollowing;
+    }
+
+    const followLabel =
+      person.follow_status && person.follow_status !== "none"
+        ? person.follow_status.replaceAll("_", " ")
+        : "Not followed";
     const rows = [
       ["Full Name", person.full_name],
       ["Designation", person.designation],
@@ -237,6 +270,9 @@
       ["Birthday", person.birthday],
       ["Twitter / X", person.twitter],
       ["Connected On", person.connected_on],
+      ["Flagged", person.is_flagged ? (person.flag_reason ? `Yes — ${person.flag_reason}` : "Yes") : "No"],
+      ["Follow Status", followLabel],
+      ["Followed At", person.followed_at ? person.followed_at.replace("T", " ").slice(0, 19) + " UTC" : ""],
       ["Last Synced", person.last_synced_at ? person.last_synced_at.replace("T", " ").slice(0, 19) + " UTC" : ""],
       ["Note / Error", person.contact_info_error],
     ];
@@ -297,6 +333,23 @@
         const job = await api("/api/insights/enrich-contacts", {
           method: "POST",
           body: JSON.stringify({ relation, limit }),
+        });
+        updateJobBanner(job);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-ni-follow-batch").addEventListener("click", async () => {
+      try {
+        const limit = Number(document.getElementById("ni-enrich-limit").value) || 15;
+        const job = await api("/api/insights/follow-batch", {
+          method: "POST",
+          body: JSON.stringify({
+            relation: ni.relation,
+            limit,
+            flagged_only: ni.flaggedOnly,
+          }),
         });
         updateJobBanner(job);
       } catch (err) {
@@ -368,6 +421,11 @@
       ni.page = 1;
       loadPeople();
     });
+    document.getElementById("ni-filter-flagged").addEventListener("change", (e) => {
+      ni.flaggedOnly = e.target.checked;
+      ni.page = 1;
+      loadPeople();
+    });
     document.getElementById("btn-ni-prev").addEventListener("click", () => {
       if (ni.page > 1) {
         ni.page -= 1;
@@ -387,17 +445,77 @@
       const id = Number(btn.dataset.id);
       const act = btn.dataset.niAct;
       const person = ni.people.find((p) => p.id === id);
-      if (act === "view" && person) {
-        openDetailModal(person);
-      } else if (act === "delete") {
-        await api(`/api/insights/people/${id}`, { method: "DELETE" });
-        await loadPeople();
+      try {
+        if (act === "view" && person) {
+          openDetailModal(person);
+        } else if (act === "flag" && person) {
+          window.openFlagModal({
+            profileUrl: person.profile_url,
+            fullName: person.full_name,
+            isFlagged: Boolean(person.is_flagged),
+            flagReason: person.flag_reason || "",
+          });
+        } else if (act === "follow" && person) {
+          await window.followLinkedInProfile({
+            profileUrl: person.profile_url,
+            fullName: person.full_name,
+            btn,
+          });
+        } else if (act === "delete") {
+          await api(`/api/insights/people/${id}`, { method: "DELETE" });
+          await loadPeople();
+        }
+      } catch (err) {
+        showToast(err.message, "error");
       }
     });
 
     ["btn-ni-detail-close", "btn-ni-detail-ok"].forEach((id) => {
       document.getElementById(id).addEventListener("click", () => {
         document.getElementById("modal-ni-detail").classList.add("hidden");
+      });
+    });
+
+    document.getElementById("btn-ni-detail-flag").addEventListener("click", () => {
+      const p = ni.activeDetailPerson;
+      if (!p) return;
+      window.openFlagModal({
+        profileUrl: p.profile_url,
+        fullName: p.full_name,
+        isFlagged: Boolean(p.is_flagged),
+        flagReason: p.flag_reason || "",
+        onSaved: (saved) => {
+          if (saved && ni.activeDetailPerson && ni.activeDetailPerson.id === p.id) {
+            ni.activeDetailPerson = {
+              ...ni.activeDetailPerson,
+              is_flagged: saved.isFlagged ? 1 : 0,
+              flag_reason: saved.isFlagged ? saved.flagReason : "",
+            };
+            openDetailModal(ni.activeDetailPerson);
+          }
+        },
+      });
+    });
+
+    document.getElementById("btn-ni-detail-follow").addEventListener("click", async () => {
+      const p = ni.activeDetailPerson;
+      if (!p) return;
+      const btn = document.getElementById("btn-ni-detail-follow");
+      await window.followLinkedInProfile({
+        profileUrl: p.profile_url,
+        fullName: p.full_name,
+        btn,
+        onDone: (res) => {
+          const st = res.result?.status;
+          if (st && st !== "failed" && ni.activeDetailPerson && ni.activeDetailPerson.id === p.id) {
+            ni.activeDetailPerson = {
+              ...ni.activeDetailPerson,
+              follow_status: st,
+              followed_at: res.result?.followed_at || new Date().toISOString(),
+            };
+            openDetailModal(ni.activeDetailPerson);
+          }
+        },
       });
     });
 
@@ -419,6 +537,10 @@
         btn.disabled = false;
         btn.textContent = prevText;
       }
+    });
+
+    document.addEventListener("app:data-synced", () => {
+      loadPeople().catch(() => {});
     });
   }
 

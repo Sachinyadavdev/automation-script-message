@@ -27,6 +27,7 @@
         </div>
         <span class="topbar-divider" aria-hidden="true"></span>
         <div class="topbar-cluster">
+          <button id="btn-global-sync" class="btn btn-secondary btn-sm" title="Sync Network Contacts, Outreach Queue, Connection Requests, flags, and follows">Sync Data</button>
           <button id="btn-load-sample" class="btn btn-ghost btn-sm" title="Load sample contacts to try the app">Load Sample</button>
           <label class="btn btn-secondary btn-sm file-btn">
             Import CSV / XLSX
@@ -96,6 +97,7 @@
             <option value="sent">Sent</option>
             <option value="skipped">Skipped</option>
             <option value="failed">Failed</option>
+            <option value="flagged">Flagged only</option>
           </select>
           <button id="btn-add-contact" class="btn btn-secondary">+ Add Contact</button>
           <button id="btn-reset-failed" class="btn btn-secondary">Reset Failed</button>
@@ -246,6 +248,8 @@
               <option value="already_connected">Already connected</option>
               <option value="already_pending">Already pending</option>
               <option value="failed_or_skipped">Failed / Skipped</option>
+              <option value="flagged">Flagged only</option>
+              <option value="followed">Followed</option>
               <option value="skipped">Skipped only</option>
               <option value="failed">Failed only</option>
             </select>
@@ -370,8 +374,9 @@
           <div class="ni-control-group">
             <span class="control-label">Contact Info</span>
             <button id="btn-ni-enrich" class="btn btn-secondary btn-sm">Load Contact Details</button>
+            <button id="btn-ni-follow-batch" class="btn btn-secondary btn-sm">Follow Batch</button>
             <span class="muted">Batch</span>
-            <input id="ni-enrich-limit" class="input quota-input" type="number" min="1" max="200" value="20" title="How many profiles to check for email/phone/location" />
+            <input id="ni-enrich-limit" class="input quota-input" type="number" min="1" max="200" value="20" title="How many profiles to check or follow per batch" />
           </div>
           <div class="ni-control-group ni-control-end">
             <label class="btn btn-secondary btn-sm file-btn">
@@ -402,6 +407,10 @@
           <label class="toggle-item" style="margin:0;align-items:center;">
             <input id="ni-filter-phone" type="checkbox" />
             <span>Has Phone</span>
+          </label>
+          <label class="toggle-item" style="margin:0;align-items:center;">
+            <input id="ni-filter-flagged" type="checkbox" />
+            <span>Flagged Only</span>
           </label>
         </div>
       </div>
@@ -808,6 +817,8 @@
       </div>
       <div id="ni-detail-body" class="ni-detail-grid"></div>
       <div class="modal-footer">
+        <button class="btn btn-secondary" id="btn-ni-detail-flag">Flag</button>
+        <button class="btn btn-secondary" id="btn-ni-detail-follow">Follow</button>
         <button class="btn btn-secondary" id="btn-ni-fetch-one">Fetch Details from LinkedIn</button>
         <a id="ni-detail-link" href="#" target="_blank" rel="noopener" class="btn btn-primary">Open LinkedIn Profile ↗</a>
         <button class="btn btn-secondary" id="btn-ni-detail-ok">Close</button>
@@ -815,7 +826,41 @@
     </div>
   </div>
 
+  <!-- MODAL: Flag / Tag Profile (synced across all tabs) -->
+  <div id="modal-flag" class="modal-backdrop hidden">
+    <div class="modal" style="width:min(440px, 100%);">
+      <div class="modal-header">
+        <div>
+          <h3>Flag Profile</h3>
+          <p id="flag-modal-target" class="muted"></p>
+        </div>
+        <button class="icon-btn" id="btn-flag-close" aria-label="Close">×</button>
+      </div>
+      <form id="form-flag">
+        <div class="chip-row" style="margin-bottom:10px;">
+          <span class="chip-hint">Tag:</span>
+          <button type="button" class="chip" data-flag-preset="Priority">Priority</button>
+          <button type="button" class="chip" data-flag-preset="Recruiter">Recruiter</button>
+          <button type="button" class="chip" data-flag-preset="Hiring Manager">Hiring Manager</button>
+          <button type="button" class="chip" data-flag-preset="Follow Up">Follow Up</button>
+          <button type="button" class="chip" data-flag-preset="Do Not Contact">Do Not Contact</button>
+        </div>
+        <div class="field">
+          <label for="flag-reason-input">Flag Reason / Note (optional)</label>
+          <input id="flag-reason-input" class="input" maxlength="120" placeholder="e.g. Referral lead, Recruiter, Do Not Contact…" />
+        </div>
+        <p class="muted" style="margin:0;">This flag syncs automatically across Outreach Queue, Connection Requests, and My Network &amp; Contacts.</p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm hidden" id="btn-flag-remove" style="margin-right:auto;">Remove Flag</button>
+          <button type="button" class="btn btn-secondary" id="btn-flag-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Flag</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
+  <script src="/actions.js"></script>
   <script src="/app.js"></script>
   <script src="/network_insights.js"></script>
   <script src="/session.js"></script>

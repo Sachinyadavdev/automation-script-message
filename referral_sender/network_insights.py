@@ -400,6 +400,18 @@ class NetworkInsightsDB:
                 CREATE INDEX IF NOT EXISTS idx_net_people_phone ON network_people(phone);
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(network_people)").fetchall()
+            }
+            for col_name, alter_sql in [
+                ("is_flagged", "ALTER TABLE network_people ADD COLUMN is_flagged INTEGER NOT NULL DEFAULT 0"),
+                ("flag_reason", "ALTER TABLE network_people ADD COLUMN flag_reason TEXT NOT NULL DEFAULT ''"),
+                ("follow_status", "ALTER TABLE network_people ADD COLUMN follow_status TEXT NOT NULL DEFAULT 'none'"),
+                ("followed_at", "ALTER TABLE network_people ADD COLUMN followed_at TEXT"),
+            ]:
+                if col_name not in existing_cols:
+                    self._conn.execute(alter_sql)
 
     def get_snapshot(self) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM profile_snapshot WHERE id = 1").fetchone()
@@ -575,6 +587,7 @@ class NetworkInsightsDB:
         search: str = "",
         has_email: bool = False,
         has_phone: bool = False,
+        flagged_only: bool = False,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -585,13 +598,15 @@ class NetworkInsightsDB:
             clauses.append("email != ''")
         if has_phone:
             clauses.append("phone != ''")
+        if flagged_only:
+            clauses.append("is_flagged = 1")
         if search and search.strip():
             pat = f"%{search.strip()}%"
             clauses.append(
                 "(full_name LIKE ? OR designation LIKE ? OR company LIKE ? "
-                "OR location LIKE ? OR email LIKE ? OR phone LIKE ? OR profile_url LIKE ?)"
+                "OR location LIKE ? OR email LIKE ? OR phone LIKE ? OR profile_url LIKE ? OR flag_reason LIKE ?)"
             )
-            params.extend([pat, pat, pat, pat, pat, pat, pat])
+            params.extend([pat, pat, pat, pat, pat, pat, pat, pat])
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where_sql, params
 
@@ -603,12 +618,14 @@ class NetworkInsightsDB:
         has_phone: bool = False,
         limit: int = 50,
         offset: int = 0,
+        flagged_only: bool = False,
     ) -> list[dict[str, Any]]:
-        where_sql, params = self._build_filter_clause(relation, search, has_email, has_phone)
+        where_sql, params = self._build_filter_clause(relation, search, has_email, has_phone, flagged_only)
         sql = f"""
             SELECT * FROM network_people
             {where_sql}
             ORDER BY
+                is_flagged DESC,
                 CASE WHEN email != '' OR phone != '' THEN 0 ELSE 1 END,
                 id ASC
             LIMIT ? OFFSET ?
@@ -623,8 +640,9 @@ class NetworkInsightsDB:
         search: str = "",
         has_email: bool = False,
         has_phone: bool = False,
+        flagged_only: bool = False,
     ) -> int:
-        where_sql, params = self._build_filter_clause(relation, search, has_email, has_phone)
+        where_sql, params = self._build_filter_clause(relation, search, has_email, has_phone, flagged_only)
         row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM network_people {where_sql}", params).fetchone()
         return int(row["cnt"]) if row else 0
 
@@ -642,6 +660,26 @@ class NetworkInsightsDB:
     def get_person(self, person_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM network_people WHERE id = ?", (person_id,)).fetchone()
         return dict(row) if row else None
+
+    def set_flag_by_url(self, profile_url: str, is_flagged: bool, flag_reason: str = "") -> int:
+        flag_val = 1 if is_flagged else 0
+        reason = str(flag_reason or "").strip() if is_flagged else ""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE network_people SET is_flagged = ?, flag_reason = ?, last_synced_at = ? WHERE profile_url = ?",
+                (flag_val, reason, utc_now_iso(), profile_url),
+            )
+        return cur.rowcount
+
+    def set_follow_by_url(self, profile_url: str, follow_status: str, followed_at: str | None = None) -> int:
+        now = utc_now_iso()
+        ts = followed_at if followed_at is not None else (now if follow_status in ("followed", "already_following") else None)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE network_people SET follow_status = ?, followed_at = COALESCE(?, followed_at), last_synced_at = ? WHERE profile_url = ?",
+                (follow_status, ts, now, profile_url),
+            )
+        return cur.rowcount
 
     def delete_person(self, person_id: int) -> bool:
         with self._lock, self._conn:
@@ -674,6 +712,12 @@ class NetworkInsightsDB:
         enriched_cnt = self._conn.execute(
             "SELECT COUNT(*) AS c FROM network_people WHERE contact_info_loaded = 1"
         ).fetchone()["c"]
+        flagged_cnt = self._conn.execute(
+            "SELECT COUNT(DISTINCT profile_url) AS c FROM network_people WHERE is_flagged = 1"
+        ).fetchone()["c"]
+        followed_cnt = self._conn.execute(
+            "SELECT COUNT(DISTINCT profile_url) AS c FROM network_people WHERE follow_status IN ('followed', 'already_following')"
+        ).fetchone()["c"]
         return {
             "loaded_connections": int(conn_cnt),
             "loaded_followers": int(foll_cnt),
@@ -682,6 +726,8 @@ class NetworkInsightsDB:
             "with_phone": int(phone_cnt),
             "with_designation": int(desig_cnt),
             "contact_info_loaded": int(enriched_cnt),
+            "flagged": int(flagged_cnt),
+            "followed": int(followed_cnt),
             "snapshot": self.get_snapshot(),
         }
 
@@ -749,6 +795,10 @@ class NetworkInsightsDB:
             "twitter",
             "connected_on",
             "profile_url",
+            "is_flagged",
+            "flag_reason",
+            "follow_status",
+            "followed_at",
             "contact_info_loaded",
             "last_synced_at",
         ]
@@ -1246,6 +1296,153 @@ class NetworkInsightsScraper:
             data["contact_info_error"] = "Contact Info modal did not load (will retry automatically)."
         return data
 
+    def follow_profile(self, profile_url: str, expected_name: str = "") -> dict[str, Any]:
+        """Follow a LinkedIn profile strictly inside <main> (never clicks sidebar Follow buttons)."""
+        assert self._page is not None
+        url = normalize_linkedin_url(profile_url)
+        self._page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        try:
+            self._page.locator("main").first.wait_for(state="visible", timeout=7000)
+        except Exception:
+            pass
+        time.sleep(random.uniform(0.6, 1.2))
+        self._check_auth_gate()
+
+        # Helper to exclude <aside> and "More profiles for you" / "People also viewed" cards
+        def _is_main_top_action(loc) -> bool:
+            try:
+                return bool(
+                    loc.evaluate(
+                        """el => {
+                            if (el.closest('aside')) return false;
+                            const sec = el.closest('section');
+                            if (sec) {
+                                const h = sec.querySelector('h2, h3');
+                                const ht = h ? (h.innerText || '').toLowerCase() : '';
+                                if (ht.includes('more profiles') || ht.includes('people also viewed') || ht.includes('people you may know')) {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }"""
+                    )
+                )
+            except Exception:
+                return False
+
+        # 1) Check if already following
+        for sel in (
+            "main button[aria-label^='Unfollow' i]",
+            "main button:has-text('Following')",
+            "main [role='button']:has-text('Following')",
+        ):
+            group = self._page.locator(sel)
+            try:
+                for idx in range(min(group.count(), 4)):
+                    loc = group.nth(idx)
+                    if not loc.is_visible(timeout=150) or not _is_main_top_action(loc):
+                        continue
+                    txt = (loc.inner_text(timeout=150) or "").strip().lower()
+                    aria = (loc.get_attribute("aria-label") or "").strip().lower()
+                    if txt == "following" or aria.startswith("unfollow"):
+                        return {"status": "already_following", "details": "Already following on LinkedIn.", "profile_url": url}
+            except Exception:
+                continue
+
+        # 2) Direct Follow button in <main> top card
+        first_token = (expected_name or "").strip().split()[0].lower() if expected_name else ""
+
+        def _matches_target_aria(aria: str) -> bool:
+            if not aria or not first_token or len(first_token) < 2:
+                return True
+            low = aria.lower()
+            if not low.startswith("follow"):
+                return True
+            return first_token in low
+
+        follow_btn = None
+        for sel in (
+            "main section button[aria-label^='Follow ' i]",
+            "main section button:has-text('Follow')",
+            "main button[aria-label^='Follow ' i]",
+            "main button:has-text('Follow')",
+        ):
+            group = self._page.locator(sel)
+            try:
+                for idx in range(min(group.count(), 6)):
+                    loc = group.nth(idx)
+                    if not loc.is_visible(timeout=150) or not _is_main_top_action(loc):
+                        continue
+                    txt = (loc.inner_text(timeout=150) or "").strip().lower()
+                    aria = (loc.get_attribute("aria-label") or "").strip()
+                    if txt == "following":
+                        return {"status": "already_following", "details": "Already following on LinkedIn.", "profile_url": url}
+                    if (txt == "follow" or aria.lower().startswith("follow ")) and _matches_target_aria(aria):
+                        follow_btn = loc
+                        break
+            except Exception:
+                continue
+            if follow_btn is not None:
+                break
+
+        # 3) Fallback: open "More" dropdown inside <main> top card and look for Follow / Unfollow
+        if follow_btn is None:
+            more_btn = None
+            for sel in ("main button[aria-label='More actions']", "main button[aria-label='More']", "main button:has-text('More')"):
+                group = self._page.locator(sel)
+                try:
+                    for idx in range(min(group.count(), 4)):
+                        loc = group.nth(idx)
+                        if loc.is_visible(timeout=150) and _is_main_top_action(loc):
+                            txt = (loc.inner_text(timeout=150) or "").strip().lower()
+                            aria = (loc.get_attribute("aria-label") or "").strip().lower()
+                            if txt == "more" or aria in ("more", "more actions"):
+                                more_btn = loc
+                                break
+                except Exception:
+                    continue
+                if more_btn is not None:
+                    break
+
+            if more_btn is not None:
+                more_btn.click(timeout=2500)
+                time.sleep(0.4)
+                for sel in (
+                    "div.artdeco-dropdown__content--is-open :text-is('Unfollow')",
+                    "div[role='menu'] :text-is('Unfollow')",
+                    "div.artdeco-dropdown__content--is-open :text-is('Following')",
+                    "div[role='menu'] :text-is('Following')",
+                ):
+                    loc = self._page.locator(sel).first
+                    try:
+                        if loc.is_visible(timeout=250):
+                            self._page.keyboard.press("Escape")
+                            return {"status": "already_following", "details": "Already following on LinkedIn.", "profile_url": url}
+                    except Exception:
+                        continue
+                for sel in (
+                    "div.artdeco-dropdown__content--is-open [role='button']:has-text('Follow')",
+                    "div.artdeco-dropdown__content--is-open li:has-text('Follow')",
+                    "div[role='menu'] [role='menuitem']:has-text('Follow')",
+                    "div[role='menu'] button:has-text('Follow')",
+                ):
+                    loc = self._page.locator(sel).first
+                    try:
+                        if loc.is_visible(timeout=300):
+                            txt = (loc.inner_text(timeout=200) or "").strip().lower()
+                            if "unfollow" not in txt and "following" not in txt:
+                                follow_btn = loc
+                                break
+                    except Exception:
+                        continue
+
+        if follow_btn is None:
+            return {"status": "failed", "details": "Follow button not found on profile.", "profile_url": url}
+
+        follow_btn.click(timeout=3000)
+        time.sleep(random.uniform(0.6, 1.1))
+        return {"status": "followed", "details": "Followed profile on LinkedIn.", "profile_url": url}
+
 
 class NetworkInsightsController:
     """Isolated background job controller for Network Insights actions."""
@@ -1255,9 +1452,13 @@ class NetworkInsightsController:
         insights_db: NetworkInsightsDB,
         config: AppConfig,
         is_other_runner_busy: Callable[[], bool] | None = None,
+        on_profile_updated: Callable[[str], None] | None = None,
+        on_follow_updated: Callable[[str, str], None] | None = None,
     ) -> None:
         self.db = insights_db
         self.config = config
+        self._on_profile_updated = on_profile_updated
+        self._on_follow_updated = on_follow_updated
         self._is_other_runner_busy = is_other_runner_busy or (lambda: False)
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1393,6 +1594,8 @@ class NetworkInsightsController:
                     try:
                         info = scraper.fetch_person_contact_info(person)
                         self.db.upsert_person(info)
+                        if self._on_profile_updated is not None:
+                            self._on_profile_updated(person["profile_url"])
                         enriched += 1
                         if info.get("email"):
                             with_email += 1
@@ -1460,6 +1663,8 @@ class NetworkInsightsController:
             scraper.start()
             info = scraper.fetch_person_contact_info(person)
             self.db.upsert_person(info)
+            if self._on_profile_updated is not None:
+                self._on_profile_updated(person["profile_url"])
             updated = self.db.get_person(person_id)
             with self._lock:
                 self.progress = 1
@@ -1481,3 +1686,108 @@ class NetworkInsightsController:
             scraper.close()
             with self._lock:
                 self.running = False
+
+    def follow_single_profile(self, profile_url: str, full_name: str = "") -> dict[str, Any]:
+        """Follow a single LinkedIn profile and propagate follow_status across databases."""
+        url = normalize_linkedin_url(profile_url)
+        if self._is_other_runner_busy():
+            raise RuntimeError("Another Playwright batch is currently running. Stop it first.")
+        with self._lock:
+            if self.running:
+                raise RuntimeError("Another Network Insights action is already running.")
+            self.running = True
+            self.action = "follow_single"
+            self.progress = 0
+            self.total = 1
+            self.message = f"Following {full_name or url}…"
+            self.last_error = ""
+
+        scraper = NetworkInsightsScraper(self.config.resolve_path(self.config.profile_dir), headless=self.config.headless)
+        try:
+            scraper.start()
+            res = scraper.follow_profile(url, expected_name=full_name)
+            st = res["status"]
+            self.db.set_follow_by_url(url, st)
+            if self._on_follow_updated is not None:
+                self._on_follow_updated(url, st)
+            with self._lock:
+                self.progress = 1
+                self.message = res["details"]
+            return res
+        except Exception as exc:
+            with self._lock:
+                self.last_error = str(exc)
+            raise
+        finally:
+            scraper.close()
+            with self._lock:
+                self.running = False
+
+    def start_batch_follow(self, targets: list[dict[str, str]]) -> dict[str, Any]:
+        """Follow a list of profiles in the background with short randomized delays."""
+        clean_targets = []
+        seen = set()
+        for t in targets:
+            try:
+                u = normalize_linkedin_url(t.get("profile_url"))
+            except ValueError:
+                continue
+            if u not in seen:
+                seen.add(u)
+                clean_targets.append({"profile_url": u, "full_name": str(t.get("full_name") or "").strip()})
+        if not clean_targets:
+            raise ValueError("No valid unfollowed profiles to follow.")
+
+        self._begin("batch_follow", len(clean_targets), f"Following {len(clean_targets)} profile(s)…")
+
+        def _worker() -> None:
+            scraper = NetworkInsightsScraper(self.config.resolve_path(self.config.profile_dir), headless=self.config.headless)
+            followed = 0
+            already = 0
+            failed = 0
+            try:
+                scraper.start()
+                for idx, tgt in enumerate(clean_targets, start=1):
+                    if self._stop_event.is_set():
+                        break
+                    with self._lock:
+                        self.message = f"Following {idx}/{len(clean_targets)}: {tgt['full_name'] or tgt['profile_url']}"
+                    try:
+                        res = scraper.follow_profile(tgt["profile_url"], expected_name=tgt["full_name"])
+                        st = res["status"]
+                        self.db.set_follow_by_url(tgt["profile_url"], st)
+                        if self._on_follow_updated is not None:
+                            self._on_follow_updated(tgt["profile_url"], st)
+                        if st == "followed":
+                            followed += 1
+                        elif st == "already_following":
+                            already += 1
+                        else:
+                            failed += 1
+                    except _AuthGateError as exc:
+                        with self._lock:
+                            self.last_error = str(exc)
+                        break
+                    except Exception:
+                        failed += 1
+                        self.db.set_follow_by_url(tgt["profile_url"], "failed")
+                        if self._on_follow_updated is not None:
+                            self._on_follow_updated(tgt["profile_url"], "failed")
+                    with self._lock:
+                        self.progress = idx
+                    if idx < len(clean_targets) and not self._stop_event.is_set():
+                        time.sleep(random.uniform(4.0, 9.0))
+
+                with self._lock:
+                    self.last_summary = {"followed": followed, "already_following": already, "failed": failed}
+                    self.message = f"Follow complete: {followed} followed, {already} already following, {failed} failed."
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = str(exc)
+            finally:
+                scraper.close()
+                with self._lock:
+                    self.running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.status()

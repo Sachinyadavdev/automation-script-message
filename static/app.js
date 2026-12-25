@@ -149,12 +149,18 @@
         const errHtml = c.last_error ? `<div class="error-note">${esc(c.last_error)}</div>` : "";
         const roleLine = [c.position, c.company].filter(Boolean).join(" @ ") || "—";
         const targetLine = c.target_role ? `<div class="muted">Target: ${esc(c.target_role)}</div>` : "";
+        const flagPill = c.is_flagged
+          ? `<span class="pill pill-flag" title="${esc(c.flag_reason || "Flagged")}">⚑ ${esc(c.flag_reason || "Flagged")}</span>`
+          : "";
+        const isFollowing = c.follow_status === "followed" || c.follow_status === "already_following";
+        const followPill = isFollowing ? `<span class="pill pill-info">Following</span>` : "";
 
         return `
           <tr data-id="${c.id}">
             <td>
               <div class="contact-name">${esc(c.full_name || "Unnamed")}</div>
               <a class="contact-link" href="${esc(c.profile_url)}" target="_blank" rel="noopener">Open profile ↗</a>
+              ${flagPill || followPill ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${flagPill}${followPill}</div>` : ""}
             </td>
             <td>
               <div>${esc(roleLine)}</div>
@@ -173,6 +179,8 @@
               <div class="row-actions">
                 <button class="btn btn-primary btn-sm" data-act="open" data-id="${c.id}" title="Copy message & open LinkedIn">Copy &amp; Open</button>
                 <button class="btn btn-secondary btn-sm" data-act="preview" data-id="${c.id}">Preview</button>
+                ${!isFollowing ? `<button class="btn btn-secondary btn-sm" data-act="follow" data-id="${c.id}">Follow</button>` : ""}
+                <button class="btn btn-secondary btn-sm${c.is_flagged ? " btn-flagged" : ""}" data-act="flag" data-id="${c.id}">${c.is_flagged ? "⚑ Flagged" : "Flag"}</button>
                 ${c.status !== "sent" ? `<button class="btn btn-secondary btn-sm" data-act="sent" data-id="${c.id}">Sent</button>` : ""}
                 ${c.status === "pending" ? `<button class="btn btn-ghost btn-sm" data-act="skip" data-id="${c.id}">Skip</button>` : ""}
                 <button class="btn btn-ghost btn-sm" data-act="delete" data-id="${c.id}" title="Delete">×</button>
@@ -502,12 +510,18 @@
           const canMarkAccepted = r.status === "sent" || r.status === "already_pending";
           const canQueueRef =
             (r.status === "accepted" || r.status === "already_connected") && r.referral_status === "none";
+          const flagPill = r.is_flagged
+            ? `<span class="pill pill-flag" title="${esc(r.flag_reason || "Flagged")}">⚑ ${esc(r.flag_reason || "Flagged")}</span>`
+            : "";
+          const isFollowing = r.follow_status === "followed" || r.follow_status === "already_following";
+          const followPill = isFollowing ? `<span class="pill pill-info">Following</span>` : "";
 
           return `
             <tr data-conn-id="${r.id}">
               <td>
                 <div class="contact-name">${esc(r.full_name || "Profile URL")}</div>
                 <a class="contact-link" href="${esc(r.profile_url)}" target="_blank" rel="noopener">${esc(r.profile_url)}</a>
+                ${flagPill || followPill ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${flagPill}${followPill}</div>` : ""}
               </td>
               <td>${esc(titleLine)}${noteLine}</td>
               <td>
@@ -523,6 +537,8 @@
                 <div class="row-actions">
                   ${canMarkAccepted ? `<button class="btn btn-primary btn-sm" data-conn-act="accepted" data-id="${r.id}">Accepted</button>` : ""}
                   ${canQueueRef ? `<button class="btn btn-primary btn-sm" data-conn-act="queue_ref" data-id="${r.id}">Queue Referral</button>` : ""}
+                  ${!isFollowing ? `<button class="btn btn-secondary btn-sm" data-conn-act="follow" data-id="${r.id}">Follow</button>` : ""}
+                  <button class="btn btn-secondary btn-sm${r.is_flagged ? " btn-flagged" : ""}" data-conn-act="flag" data-id="${r.id}">${r.is_flagged ? "⚑ Flagged" : "Flag"}</button>
                   ${r.status === "pending" ? `<button class="btn btn-secondary btn-sm" data-conn-act="sent" data-id="${r.id}">Mark Sent</button>` : ""}
                   ${r.status === "pending" ? `<button class="btn btn-ghost btn-sm" data-conn-act="skip" data-id="${r.id}">Skip</button>` : ""}
                   <button class="btn btn-ghost btn-sm" data-conn-act="delete" data-id="${r.id}" title="Delete">×</button>
@@ -772,6 +788,19 @@
             warn.classList.add("hidden");
           }
           openModal("modal-preview");
+        } else if (act === "flag") {
+          window.openFlagModal({
+            profileUrl: contact.profile_url,
+            fullName: contact.full_name,
+            isFlagged: Boolean(contact.is_flagged),
+            flagReason: contact.flag_reason || "",
+          });
+        } else if (act === "follow") {
+          await window.followLinkedInProfile({
+            profileUrl: contact.profile_url,
+            fullName: contact.full_name,
+            btn,
+          });
         } else if (act === "sent") {
           await api(`/api/contacts/${id}`, {
             method: "PATCH",
@@ -1164,7 +1193,25 @@
       if (!btn) return;
       const id = Number(btn.dataset.id);
       const act = btn.dataset.connAct;
+      const req = state.connRequests.find((r) => r.id === id);
       try {
+        if (act === "flag" && req) {
+          window.openFlagModal({
+            profileUrl: req.profile_url,
+            fullName: req.full_name,
+            isFlagged: Boolean(req.is_flagged),
+            flagReason: req.flag_reason || "",
+          });
+          return;
+        }
+        if (act === "follow" && req) {
+          await window.followLinkedInProfile({
+            profileUrl: req.profile_url,
+            fullName: req.full_name,
+            btn,
+          });
+          return;
+        }
         if (act === "queue_ref") {
           await api(`/api/connections/${id}/queue-referral`, { method: "POST", body: "{}" });
           toast("Queued in Outreach Queue for job referral message!", "success");
@@ -1187,6 +1234,11 @@
       } catch (err) {
         toast(err.message, "error");
       }
+    });
+
+    document.addEventListener("app:data-synced", () => {
+      loadContactsOnly().catch(() => {});
+      loadConnectionRequests().catch(() => {});
     });
   }
 

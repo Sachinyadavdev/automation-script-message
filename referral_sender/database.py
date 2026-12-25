@@ -110,6 +110,19 @@ class Database:
                 """
             )
             # Safe forward migration for existing databases
+            existing_contact_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(contacts)").fetchall()
+            }
+            for col_name, alter_sql in [
+                ("is_flagged", "ALTER TABLE contacts ADD COLUMN is_flagged INTEGER NOT NULL DEFAULT 0"),
+                ("flag_reason", "ALTER TABLE contacts ADD COLUMN flag_reason TEXT NOT NULL DEFAULT ''"),
+                ("follow_status", "ALTER TABLE contacts ADD COLUMN follow_status TEXT NOT NULL DEFAULT 'none'"),
+                ("followed_at", "ALTER TABLE contacts ADD COLUMN followed_at TEXT"),
+            ]:
+                if col_name not in existing_contact_cols:
+                    self._conn.execute(alter_sql)
+
             existing_cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(connection_requests)").fetchall()
@@ -119,6 +132,10 @@ class Database:
                 ("referral_status", "ALTER TABLE connection_requests ADD COLUMN referral_status TEXT NOT NULL DEFAULT 'none'"),
                 ("referral_contact_id", "ALTER TABLE connection_requests ADD COLUMN referral_contact_id INTEGER"),
                 ("referral_sent_at", "ALTER TABLE connection_requests ADD COLUMN referral_sent_at TEXT"),
+                ("is_flagged", "ALTER TABLE connection_requests ADD COLUMN is_flagged INTEGER NOT NULL DEFAULT 0"),
+                ("flag_reason", "ALTER TABLE connection_requests ADD COLUMN flag_reason TEXT NOT NULL DEFAULT ''"),
+                ("follow_status", "ALTER TABLE connection_requests ADD COLUMN follow_status TEXT NOT NULL DEFAULT 'none'"),
+                ("followed_at", "ALTER TABLE connection_requests ADD COLUMN followed_at TEXT"),
             ]
             for col_name, alter_sql in migrations:
                 if col_name not in existing_cols:
@@ -233,26 +250,30 @@ class Database:
         search: str | None = None,
         limit: int = 500,
         offset: int = 0,
+        flagged_only: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
 
-        if status and status != "all":
+        if flagged_only or status == "flagged":
+            clauses.append("is_flagged = 1")
+        elif status and status != "all":
             clauses.append("status = ?")
             params.append(status)
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
             clauses.append(
-                "(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR target_role LIKE ? OR profile_url LIKE ?)"
+                "(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR target_role LIKE ? OR profile_url LIKE ? OR flag_reason LIKE ?)"
             )
-            params.extend([pattern, pattern, pattern, pattern, pattern])
+            params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT * FROM contacts
             {where_sql}
             ORDER BY
+                is_flagged DESC,
                 CASE status
                     WHEN 'pending' THEN 0
                     WHEN 'failed' THEN 1
@@ -268,20 +289,27 @@ class Database:
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def count_contacts(self, status: str | None = None, search: str | None = None) -> int:
+    def count_contacts(
+        self,
+        status: str | None = None,
+        search: str | None = None,
+        flagged_only: bool = False,
+    ) -> int:
         clauses: list[str] = []
         params: list[Any] = []
 
-        if status and status != "all":
+        if flagged_only or status == "flagged":
+            clauses.append("is_flagged = 1")
+        elif status and status != "all":
             clauses.append("status = ?")
             params.append(status)
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
             clauses.append(
-                "(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR target_role LIKE ? OR profile_url LIKE ?)"
+                "(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR target_role LIKE ? OR profile_url LIKE ? OR flag_reason LIKE ?)"
             )
-            params.extend([pattern, pattern, pattern, pattern, pattern])
+            params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM contacts {where_sql}", params).fetchone()
@@ -314,6 +342,11 @@ class Database:
             "last_error",
             "sent_at",
             "profile_url",
+            "is_flagged",
+            "flag_reason",
+            "follow_status",
+            "followed_at",
+            "extra_json",
         }
         filtered = {k: v for k, v in updates.items() if k in allowed}
         if not filtered:
@@ -490,11 +523,46 @@ class Database:
         for r in rows:
             counts[r["status"]] = int(r["cnt"])
             total += int(r["cnt"])
+        flagged = self._conn.execute("SELECT COUNT(*) AS c FROM contacts WHERE is_flagged = 1").fetchone()["c"]
+        followed = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM contacts WHERE follow_status IN ('followed', 'already_following')"
+        ).fetchone()["c"]
         return {
             "total": total,
             **counts,
+            "flagged": int(flagged),
+            "followed": int(followed),
             "sent_today": self.count_sent_today(),
         }
+
+    def set_flag_by_url(self, profile_url: str, is_flagged: bool, flag_reason: str = "") -> int:
+        now = utc_now_iso()
+        flag_val = 1 if is_flagged else 0
+        reason = str(flag_reason or "").strip() if is_flagged else ""
+        with self._lock, self._conn:
+            c1 = self._conn.execute(
+                "UPDATE contacts SET is_flagged = ?, flag_reason = ?, updated_at = ? WHERE profile_url = ?",
+                (flag_val, reason, now, profile_url),
+            )
+            c2 = self._conn.execute(
+                "UPDATE connection_requests SET is_flagged = ?, flag_reason = ?, updated_at = ? WHERE profile_url = ?",
+                (flag_val, reason, now, profile_url),
+            )
+        return c1.rowcount + c2.rowcount
+
+    def set_follow_by_url(self, profile_url: str, follow_status: str, followed_at: str | None = None) -> int:
+        now = utc_now_iso()
+        ts = followed_at if followed_at is not None else (now if follow_status in ("followed", "already_following") else None)
+        with self._lock, self._conn:
+            c1 = self._conn.execute(
+                "UPDATE contacts SET follow_status = ?, followed_at = COALESCE(?, followed_at), updated_at = ? WHERE profile_url = ?",
+                (follow_status, ts, now, profile_url),
+            )
+            c2 = self._conn.execute(
+                "UPDATE connection_requests SET follow_status = ?, followed_at = COALESCE(?, followed_at), updated_at = ? WHERE profile_url = ?",
+                (follow_status, ts, now, profile_url),
+            )
+        return c1.rowcount + c2.rowcount
 
     def export_contacts_csv(self, output_path: Path | str) -> Path:
         path = Path(output_path)
@@ -512,6 +580,9 @@ class Database:
             "profile_url",
             "email",
             "status",
+            "is_flagged",
+            "flag_reason",
+            "follow_status",
             "message_source",
             "attempts",
             "sent_at",
@@ -600,12 +671,20 @@ class Database:
         search: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        flagged_only: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
 
+        if flagged_only:
+            clauses.append("is_flagged = 1")
+
         if status and status != "all":
-            if status == "referral_sent":
+            if status == "flagged":
+                clauses.append("is_flagged = 1")
+            elif status == "followed":
+                clauses.append("follow_status IN ('followed', 'already_following')")
+            elif status == "referral_sent":
                 clauses.append("referral_status = 'sent'")
             elif status == "referral_queued":
                 clauses.append("referral_status = 'queued'")
@@ -619,14 +698,15 @@ class Database:
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
-            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ?)")
-            params.extend([pattern, pattern, pattern, pattern])
+            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ? OR flag_reason LIKE ?)")
+            params.extend([pattern, pattern, pattern, pattern, pattern])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT * FROM connection_requests
             {where_sql}
             ORDER BY
+                is_flagged DESC,
                 CASE status
                     WHEN 'accepted' THEN 0
                     WHEN 'pending' THEN 1
@@ -644,12 +724,24 @@ class Database:
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def count_connection_requests(self, status: str | None = None, search: str | None = None) -> int:
+    def count_connection_requests(
+        self,
+        status: str | None = None,
+        search: str | None = None,
+        flagged_only: bool = False,
+    ) -> int:
         clauses: list[str] = []
         params: list[Any] = []
 
+        if flagged_only:
+            clauses.append("is_flagged = 1")
+
         if status and status != "all":
-            if status == "referral_sent":
+            if status == "flagged":
+                clauses.append("is_flagged = 1")
+            elif status == "followed":
+                clauses.append("follow_status IN ('followed', 'already_following')")
+            elif status == "referral_sent":
                 clauses.append("referral_status = 'sent'")
             elif status == "referral_queued":
                 clauses.append("referral_status = 'queued'")
@@ -663,8 +755,8 @@ class Database:
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
-            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ?)")
-            params.extend([pattern, pattern, pattern, pattern])
+            clauses.append("(full_name LIKE ? OR company LIKE ? OR position LIKE ? OR profile_url LIKE ? OR flag_reason LIKE ?)")
+            params.extend([pattern, pattern, pattern, pattern, pattern])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM connection_requests {where_sql}", params).fetchone()
@@ -690,6 +782,10 @@ class Database:
             "referral_contact_id",
             "referral_sent_at",
             "profile_url",
+            "is_flagged",
+            "flag_reason",
+            "follow_status",
+            "followed_at",
         }
         filtered = {k: v for k, v in updates.items() if k in allowed}
         if not filtered:
@@ -915,9 +1011,17 @@ class Database:
         for r in rows:
             counts[r["status"]] = int(r["cnt"])
             total += int(r["cnt"])
+        total_conn_flagged = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE is_flagged = 1"
+        ).fetchone()["cnt"]
+        total_conn_followed = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM connection_requests WHERE follow_status IN ('followed', 'already_following')"
+        ).fetchone()["cnt"]
         return {
             "total": total,
             **counts,
+            "flagged": int(total_conn_flagged),
+            "followed": int(total_conn_followed),
             "sent_today": self.count_connections_sent_today(),
         }
 
