@@ -270,6 +270,12 @@
     const tpl = state.template || {};
     document.getElementById("tpl-name").value = tpl.name || "Default Referral Draft";
     document.getElementById("tpl-body").value = tpl.body || "";
+    const catEl = document.getElementById("tpl-category");
+    const subjEl = document.getElementById("tpl-subject");
+    const notesEl = document.getElementById("tpl-notes");
+    if (catEl) catEl.value = tpl.category || "referral";
+    if (subjEl) subjEl.value = tpl.subject || "";
+    if (notesEl) notesEl.value = tpl.notes || "";
   }
 
   function populatePreviewSelect() {
@@ -933,11 +939,15 @@
       try {
         const name = document.getElementById("tpl-name").value;
         const body = document.getElementById("tpl-body").value;
+        const category = document.getElementById("tpl-category")?.value || "referral";
+        const subject = document.getElementById("tpl-subject")?.value || "";
+        const notes = document.getElementById("tpl-notes")?.value || "";
         const preferCustom = document.getElementById("chk-prefer-custom").checked;
-        await api("/api/template", { method: "PUT", body: JSON.stringify({ name, body }) });
+        await api("/api/template", { method: "PUT", body: JSON.stringify({ name, body, category, subject, notes, make_active: true }) });
         await api("/api/config", { method: "PUT", body: JSON.stringify({ prefer_custom_message: preferCustom }) });
-        state.template = { name, body };
+        state.template = { name, body, category, subject, notes };
         state.config.prefer_custom_message = preferCustom;
+        document.dispatchEvent(new CustomEvent("app:templates-updated"));
         toast("Draft saved & queue previews updated.", "success");
         await loadContactsOnly();
       } catch (err) {

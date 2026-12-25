@@ -81,6 +81,7 @@
       <button class="tab" data-tab="connect">Connection Requests</button>
       <button class="tab" data-tab="network">My Network &amp; Contacts</button>
       <button class="tab" data-tab="draft">Message Draft</button>
+      <button class="tab" data-tab="library">Resumes &amp; Recruiters</button>
       <button class="tab" data-tab="settings">Settings &amp; Safety</button>
       <button class="tab" data-tab="logs">Activity Log</button>
     </nav>
@@ -444,19 +445,61 @@
 
     <!-- TAB 2: MESSAGE DRAFT -->
     <main class="tab-panel" id="panel-draft">
+      <section class="card" style="margin-bottom:14px;">
+        <div class="card-header">
+          <div>
+            <h2>Saved Draft Templates &amp; Success Rate</h2>
+            <p class="muted">Store multiple drafts for recruiters, referrals, and follow-ups. Track sent and positive reply counts to see which draft converts best.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="tpl-category-filter" class="input select-sm">
+              <option value="all">All categories</option>
+              <option value="recruiter">Recruiter</option>
+              <option value="referral">Referral</option>
+              <option value="follow_up">Follow Up</option>
+              <option value="cold_email">Cold Email</option>
+              <option value="other">Other</option>
+            </select>
+            <button type="button" id="btn-tpl-new" class="btn btn-secondary btn-sm">+ New Template</button>
+          </div>
+        </div>
+        <div id="saved-templates-list" class="lib-grid">
+          <div class="empty-state" style="grid-column:1/-1;">Loading saved templates…</div>
+        </div>
+      </section>
+
       <div class="split-grid">
         <section class="card">
           <div class="card-header">
             <div>
-              <h2>Personalized Referral Draft</h2>
+              <h2>Template Editor</h2>
               <p class="muted">Use placeholders like <code>{first_name}</code>, <code>{company}</code>, or fallbacks like <code>{custom_note|default text}</code>. Double braces <code>{{var}}</code> also work.</p>
             </div>
-            <button id="btn-save-template" class="btn btn-primary">Save Draft</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-save-template-draft" class="btn btn-secondary">Save to Library</button>
+              <button id="btn-save-template" class="btn btn-primary">Save &amp; Use for Queue</button>
+            </div>
           </div>
 
-          <div class="field">
-            <label for="tpl-name">Draft Name</label>
-            <input id="tpl-name" class="input" type="text" placeholder="Default Referral Draft" />
+          <div class="form-grid" style="margin-bottom:6px;">
+            <div class="field">
+              <label for="tpl-name">Draft Name</label>
+              <input id="tpl-name" class="input" type="text" placeholder="e.g. Recruiter Cold Outreach" />
+            </div>
+            <div class="field">
+              <label for="tpl-category">Category</label>
+              <select id="tpl-category" class="input">
+                <option value="referral">Referral</option>
+                <option value="recruiter">Recruiter</option>
+                <option value="follow_up">Follow Up</option>
+                <option value="cold_email">Cold Email</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+            <div class="field span-2">
+              <label for="tpl-subject">Subject Line (optional — for email / InMail)</label>
+              <input id="tpl-subject" class="input" type="text" placeholder="e.g. Application for {position|Software Engineer} — {full_name}" />
+            </div>
           </div>
 
           <div class="chip-row" id="placeholder-chips">
@@ -468,11 +511,17 @@
             <button type="button" class="chip" data-insert="{position}">{position}</button>
             <button type="button" class="chip" data-insert="{target_role|Software Engineer}">{target_role}</button>
             <button type="button" class="chip" data-insert="{job_link}">{job_link}</button>
+            <button type="button" class="chip" data-insert="{resume_name}">{resume_name}</button>
             <button type="button" class="chip" data-insert="{custom_note|}">{custom_note}</button>
           </div>
 
           <div class="field">
-            <textarea id="tpl-body" class="textarea" rows="13" placeholder="Paste your drafted referral message here…"></textarea>
+            <textarea id="tpl-body" class="textarea" rows="12" placeholder="Paste your drafted referral or recruiter message here…"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="tpl-notes">Notes (optional)</label>
+            <input id="tpl-notes" class="input" type="text" placeholder="e.g. Best for technical recruiters on LinkedIn" />
           </div>
 
           <div class="inline-check">
@@ -496,6 +545,87 @@
           <div id="preview-warning" class="alert alert-warning hidden"></div>
           <pre id="preview-box" class="message-preview">Import a contact to preview your personalized message.</pre>
         </section>
+      </div>
+    </main>
+
+    <!-- TAB: RESUMES & RECRUITERS -->
+    <main class="tab-panel" id="panel-library">
+      <section class="card" style="margin-bottom:16px;">
+        <div class="card-header">
+          <div>
+            <h2>Resume Types &amp; Success Rate</h2>
+            <p class="muted">Save each tailored resume variant (file upload or link) and track shortlist / positive response rates.</p>
+          </div>
+          <button type="button" id="btn-add-resume" class="btn btn-primary btn-sm">+ Add Resume Type</button>
+        </div>
+        <div id="resumes-grid" class="lib-grid">
+          <div class="empty-state" style="grid-column:1/-1;">No resume types saved yet. Click <strong>+ Add Resume Type</strong> to add your first version.</div>
+        </div>
+      </section>
+
+      <section class="stats-grid" id="rec-kpi-grid" style="margin-bottom:12px;">
+        <button class="stat-card rec-stat-card active" data-rec-filter="all">
+          <span class="stat-label">Total HR / Recruiters</span>
+          <span class="stat-value" id="rec-stat-total">0</span>
+        </button>
+        <button class="stat-card rec-stat-card" data-rec-filter="new">
+          <span class="stat-label">New</span>
+          <span class="stat-value accent-blue" id="rec-stat-new">0</span>
+        </button>
+        <button class="stat-card rec-stat-card" data-rec-filter="contacted">
+          <span class="stat-label">Contacted</span>
+          <span class="stat-value accent-amber" id="rec-stat-contacted">0</span>
+        </button>
+        <button class="stat-card rec-stat-card" data-rec-filter="replied">
+          <span class="stat-label">Replied</span>
+          <span class="stat-value accent-green" id="rec-stat-replied">0</span>
+        </button>
+        <button class="stat-card rec-stat-card" data-rec-filter="interviewing">
+          <span class="stat-label">Interviewing</span>
+          <span class="stat-value accent-blue" id="rec-stat-interviewing">0</span>
+        </button>
+        <button class="stat-card rec-stat-card" data-rec-filter="offer">
+          <span class="stat-label">Offer</span>
+          <span class="stat-value accent-green" id="rec-stat-offer">0</span>
+        </button>
+      </section>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="rec-search" type="search" class="input search-input" placeholder="Search recruiter name, company, email, phone, notes…" />
+          <select id="rec-status-filter" class="input select-sm">
+            <option value="all">All statuses</option>
+            <option value="new">New</option>
+            <option value="contacted">Contacted</option>
+            <option value="follow_up">Follow Up</option>
+            <option value="replied">Replied</option>
+            <option value="interviewing">Interviewing</option>
+            <option value="offer">Offer</option>
+            <option value="closed">Closed</option>
+          </select>
+        </div>
+        <div class="toolbar-right">
+          <a href="/api/recruiters/export" class="btn btn-secondary btn-sm">Export CSV</a>
+          <button type="button" id="btn-add-recruiter" class="btn btn-primary btn-sm">+ Add HR / Recruiter</button>
+        </div>
+      </div>
+
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>HR / Recruiter</th>
+              <th>Company &amp; Role</th>
+              <th>Contact Details</th>
+              <th>Template &amp; Resume</th>
+              <th>Status</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="rec-tbody">
+            <tr><td colspan="6" class="empty-state">No HR or recruiter contacts saved yet. Click <strong>+ Add HR / Recruiter</strong> to add one.</td></tr>
+          </tbody>
+        </table>
       </div>
     </main>
 
@@ -837,7 +967,7 @@
         <button class="icon-btn" id="btn-flag-close" aria-label="Close">×</button>
       </div>
       <form id="form-flag">
-        <div class="chip-row" style="margin-bottom:10px;">
+        <div class="chip-row" id="flag-presets-row" style="margin-bottom:10px;">
           <span class="chip-hint">Tag:</span>
           <button type="button" class="chip" data-flag-preset="Priority">Priority</button>
           <button type="button" class="chip" data-flag-preset="Recruiter">Recruiter</button>
@@ -846,8 +976,12 @@
           <button type="button" class="chip" data-flag-preset="Do Not Contact">Do Not Contact</button>
         </div>
         <div class="field">
-          <label for="flag-reason-input">Flag Reason / Note (optional)</label>
-          <input id="flag-reason-input" class="input" maxlength="120" placeholder="e.g. Referral lead, Recruiter, Do Not Contact…" />
+          <label for="flag-reason-input">Flag Name / Reason (optional)</label>
+          <div class="flag-input-row">
+            <input id="flag-reason-input" class="input" maxlength="120" placeholder="Select a tag above or type a custom flag…" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-flag-add-preset" title="Save this text as a reusable custom flag">+ Add Flag</button>
+          </div>
+          <span class="muted" style="font-size:11.5px;">Click <strong>+ Add Flag</strong> to save a custom flag chip for reuse across all profiles.</span>
         </div>
         <p class="muted" style="margin:0;">This flag syncs automatically across Outreach Queue, Connection Requests, and My Network &amp; Contacts.</p>
         <div class="modal-footer">
@@ -859,10 +993,215 @@
     </div>
   </div>
 
+  <!-- MODAL: Add / Edit Resume Type -->
+  <div id="modal-resume" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-resume-title">Add Resume Type</h3>
+          <p class="muted">Upload a PDF/DOCX file (stored locally in <code>data/resumes/</code>) or paste a cloud link.</p>
+        </div>
+        <button class="icon-btn" data-lib-close="modal-resume" aria-label="Close">×</button>
+      </div>
+      <form id="form-resume" class="form-grid">
+        <div class="field span-2">
+          <label for="res-name">Resume Name *</label>
+          <input id="res-name" class="input" required placeholder="e.g. Full Stack Engineer — Python &amp; React" />
+        </div>
+        <div class="field">
+          <label for="res-role-type">Role / Type</label>
+          <input id="res-role-type" class="input" placeholder="e.g. Full Stack, Backend, AI/Data" />
+        </div>
+        <div class="field">
+          <label for="res-version">Version (optional)</label>
+          <input id="res-version" class="input" placeholder="e.g. v3.1" />
+        </div>
+        <div class="field span-2">
+          <label for="res-file">Upload Resume File (optional — .pdf, .doc, .docx, .txt, max 10 MB)</label>
+          <input id="res-file" class="input" type="file" accept=".pdf,.doc,.docx,.txt,.rtf" />
+          <span class="muted" id="res-file-current" style="font-size:11.5px;"></span>
+        </div>
+        <div class="field span-2">
+          <label for="res-url">External Link (optional — Google Drive / Dropbox / Portfolio)</label>
+          <input id="res-url" class="input" type="url" placeholder="https://drive.google.com/..." />
+        </div>
+        <div class="field">
+          <label for="res-sent">Sent Count</label>
+          <input id="res-sent" class="input" type="number" min="0" value="0" />
+        </div>
+        <div class="field">
+          <label for="res-success">Success Count (Replies / Shortlists)</label>
+          <input id="res-success" class="input" type="number" min="0" value="0" />
+        </div>
+        <div class="field span-2">
+          <label for="res-notes">Notes / Keywords</label>
+          <input id="res-notes" class="input" placeholder="e.g. Emphasizes FastAPI, Next.js, AWS, system design" />
+        </div>
+        <div class="field span-2">
+          <label class="toggle-item" style="margin:0;">
+            <input id="res-default" type="checkbox" />
+            <span>Set as default resume</span>
+          </label>
+        </div>
+        <div class="modal-footer span-2">
+          <button type="button" class="btn btn-secondary" data-lib-close="modal-resume">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Resume</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Edit Template Metadata & Success Stats -->
+  <div id="modal-tpl-stats" class="modal-backdrop hidden">
+    <div class="modal" style="width:min(460px, 100%);">
+      <div class="modal-header">
+        <div>
+          <h3>Edit Template Details &amp; Stats</h3>
+          <p id="tpl-stats-target" class="muted"></p>
+        </div>
+        <button class="icon-btn" data-lib-close="modal-tpl-stats" aria-label="Close">×</button>
+      </div>
+      <form id="form-tpl-stats" class="form-grid">
+        <div class="field span-2">
+          <label for="tstat-name">Template Name *</label>
+          <input id="tstat-name" class="input" required />
+        </div>
+        <div class="field span-2">
+          <label for="tstat-category">Category</label>
+          <select id="tstat-category" class="input">
+            <option value="referral">Referral</option>
+            <option value="recruiter">Recruiter</option>
+            <option value="follow_up">Follow Up</option>
+            <option value="cold_email">Cold Email</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tstat-sent">Sent Count</label>
+          <input id="tstat-sent" class="input" type="number" min="0" value="0" />
+        </div>
+        <div class="field">
+          <label for="tstat-success">Success Count (Replies / Referrals)</label>
+          <input id="tstat-success" class="input" type="number" min="0" value="0" />
+        </div>
+        <div class="field span-2">
+          <label for="tstat-notes">Notes</label>
+          <input id="tstat-notes" class="input" />
+        </div>
+        <div class="modal-footer span-2">
+          <button type="button" class="btn btn-secondary" data-lib-close="modal-tpl-stats">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Add / Edit HR or Recruiter -->
+  <div id="modal-recruiter" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-recruiter-title">Add HR / Recruiter</h3>
+          <p class="muted">Save HR and recruiter contact details for targeted outreach and follow-ups.</p>
+        </div>
+        <button class="icon-btn" data-lib-close="modal-recruiter" aria-label="Close">×</button>
+      </div>
+      <form id="form-recruiter" class="form-grid">
+        <div class="field">
+          <label for="rec-name">Full Name *</label>
+          <input id="rec-name" class="input" required placeholder="e.g. Ananya Verma" />
+        </div>
+        <div class="field">
+          <label for="rec-role-title">Title / Role</label>
+          <input id="rec-role-title" class="input" placeholder="e.g. Technical Recruiter" />
+        </div>
+        <div class="field">
+          <label for="rec-company">Company</label>
+          <input id="rec-company" class="input" placeholder="e.g. Stripe" />
+        </div>
+        <div class="field">
+          <label for="rec-location">Location</label>
+          <input id="rec-location" class="input" placeholder="e.g. Bengaluru, India" />
+        </div>
+        <div class="field">
+          <label for="rec-email">Email</label>
+          <input id="rec-email" class="input" type="email" placeholder="ananya@company.com" />
+        </div>
+        <div class="field">
+          <label for="rec-phone">Phone</label>
+          <input id="rec-phone" class="input" placeholder="+91 98765 43210" />
+        </div>
+        <div class="field span-2">
+          <label for="rec-linkedin">LinkedIn URL (optional)</label>
+          <input id="rec-linkedin" class="input" placeholder="https://www.linkedin.com/in/example/" />
+        </div>
+        <div class="field">
+          <label for="rec-status">Status</label>
+          <select id="rec-status" class="input">
+            <option value="new">New</option>
+            <option value="contacted">Contacted</option>
+            <option value="follow_up">Follow Up</option>
+            <option value="replied">Replied</option>
+            <option value="interviewing">Interviewing</option>
+            <option value="offer">Offer</option>
+            <option value="closed">Closed</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="rec-notes">Notes (optional)</label>
+          <input id="rec-notes" class="input" placeholder="e.g. Hiring for Senior Python Engineer" />
+        </div>
+        <div class="modal-footer span-2">
+          <button type="button" class="btn btn-secondary" data-lib-close="modal-recruiter">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Contact</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Quick Send Draft Template to Recruiter -->
+  <div id="modal-recruiter-send" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="rec-send-title">Send Draft to Recruiter</h3>
+          <p id="rec-send-sub" class="muted"></p>
+        </div>
+        <button class="icon-btn" data-lib-close="modal-recruiter-send" aria-label="Close">×</button>
+      </div>
+      <div class="form-grid" style="margin-bottom:10px;">
+        <div class="field">
+          <label for="rec-send-template">Draft Template</label>
+          <select id="rec-send-template" class="input"></select>
+        </div>
+        <div class="field">
+          <label for="rec-send-resume">Resume Type</label>
+          <select id="rec-send-resume" class="input"></select>
+        </div>
+      </div>
+      <div id="rec-send-subject-wrap" class="field hidden">
+        <label>Subject Preview</label>
+        <input id="rec-send-subject" class="input" readonly />
+      </div>
+      <div class="field">
+        <label>Message Preview (editable before copying)</label>
+        <textarea id="rec-send-body" class="textarea" rows="8"></textarea>
+      </div>
+      <div id="rec-send-resume-info" class="muted" style="font-size:12px;margin-bottom:6px;"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-lib-close="modal-recruiter-send">Close</button>
+        <a id="rec-send-mailto" class="btn btn-secondary hidden" href="#">Open Email</a>
+        <a id="rec-send-linkedin" class="btn btn-secondary hidden" href="#" target="_blank" rel="noopener">Open LinkedIn ↗</a>
+        <button type="button" id="btn-rec-send-copy" class="btn btn-primary">Copy &amp; Mark Sent</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
   <script src="/actions.js"></script>
   <script src="/app.js"></script>
   <script src="/network_insights.js"></script>
+  <script src="/library.js"></script>
   <script src="/session.js"></script>
 </body>
 </html>

@@ -413,6 +413,51 @@ class TestSyncFlagFollowAPI(unittest.TestCase):
         assert c2 is not None
         self.assertEqual(json.loads(c2["extra_json"])["phone"], "+1 555-0100")
 
+    def test_custom_flags_crud_and_persistence(self):
+        url_1 = "https://www.linkedin.com/in/custom-flag-person/"
+        self.ctx.db.upsert_contact({"profile_url": url_1, "full_name": "Custom Flag Person"})
+        self.ctx.insights_db.upsert_person({"profile_url": url_1, "full_name": "Custom Flag Person"})
+
+        # Defaults returned, custom flags initially empty
+        status, initial = self._req("GET", "/api/flags")
+        self.assertEqual(status, 200)
+        self.assertIn("Priority", initial["defaults"])
+        self.assertEqual(initial["flags"], [])
+
+        # Add a custom flag
+        status, created = self._req("POST", "/api/flags", {"name": "  Referred   Lead  "})
+        self.assertEqual(status, 200)
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(created["flag"]["name"], "Referred Lead")
+        fid = created["flag"]["id"]
+        self.assertEqual(len(created["flags"]), 1)
+
+        # Case-insensitive dedupe for custom and default flags
+        _, dup_custom = self._req("POST", "/api/flags", {"name": "referred lead"})
+        self.assertEqual(dup_custom["status"], "exists")
+        self.assertEqual(len(dup_custom["flags"]), 1)
+        _, dup_default = self._req("POST", "/api/flags", {"name": "priority"})
+        self.assertEqual(dup_default["status"], "exists")
+
+        # Apply the custom flag to a profile across both DBs
+        self._req(
+            "POST",
+            "/api/profile/flag",
+            {"profile_url": url_1, "is_flagged": True, "flag_reason": "Referred Lead"},
+        )
+        ct = _contact_by_url(self.ctx.db, url_1)
+        assert ct is not None
+        self.assertEqual(ct["flag_reason"], "Referred Lead")
+
+        # Delete custom flag preset -> preset removed, profile keeps its flag_reason
+        status, deleted = self._req("DELETE", f"/api/flags/{fid}")
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(deleted["flags"], [])
+        ct_after = _contact_by_url(self.ctx.db, url_1)
+        assert ct_after is not None
+        self.assertEqual(ct_after["flag_reason"], "Referred Lead")
+
 
 if __name__ == "__main__":
     unittest.main()

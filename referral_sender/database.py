@@ -12,6 +12,18 @@ from typing import Any
 
 VALID_STATUSES = ("pending", "drafted", "sent", "skipped", "failed")
 VALID_CONNECTION_STATUSES = ("pending", "sent", "accepted", "already_connected", "already_pending", "skipped", "failed")
+DEFAULT_FLAGS = ("Priority", "Recruiter", "Hiring Manager", "Follow Up", "Do Not Contact")
+VALID_TEMPLATE_CATEGORIES = ("referral", "recruiter", "follow_up", "cold_email", "other")
+VALID_RECRUITER_STATUSES = ("new", "contacted", "replied", "interviewing", "follow_up", "offer", "closed")
+
+
+def _with_success_rate(row_dict: dict[str, Any]) -> dict[str, Any]:
+    sent = max(0, int(row_dict.get("sent_count") or 0))
+    succ = max(0, int(row_dict.get("success_count") or 0))
+    row_dict["sent_count"] = sent
+    row_dict["success_count"] = succ
+    row_dict["success_rate"] = round((succ / sent) * 100, 1) if sent > 0 else 0.0
+    return row_dict
 
 
 def utc_now_iso() -> str:
@@ -107,6 +119,52 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_conn_req_status ON connection_requests(status);
+
+                CREATE TABLE IF NOT EXISTS custom_flags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS resumes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    role_type TEXT NOT NULL DEFAULT 'General',
+                    version TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    external_url TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    sent_count INTEGER NOT NULL DEFAULT 0,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS recruiters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_name TEXT NOT NULL,
+                    role_title TEXT NOT NULL DEFAULT '',
+                    company TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    linkedin_url TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'new',
+                    template_id INTEGER,
+                    resume_id INTEGER,
+                    success_counted INTEGER NOT NULL DEFAULT 0,
+                    last_contacted_at TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE SET NULL,
+                    FOREIGN KEY (resume_id) REFERENCES resumes(id) ON DELETE SET NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_recruiters_status ON recruiters(status);
+                CREATE INDEX IF NOT EXISTS idx_recruiters_company ON recruiters(company);
                 """
             )
             # Safe forward migration for existing databases
@@ -139,6 +197,20 @@ class Database:
             ]
             for col_name, alter_sql in migrations:
                 if col_name not in existing_cols:
+                    self._conn.execute(alter_sql)
+
+            existing_tpl_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(templates)").fetchall()
+            }
+            for col_name, alter_sql in [
+                ("category", "ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT 'referral'"),
+                ("subject", "ALTER TABLE templates ADD COLUMN subject TEXT NOT NULL DEFAULT ''"),
+                ("notes", "ALTER TABLE templates ADD COLUMN notes TEXT NOT NULL DEFAULT ''"),
+                ("sent_count", "ALTER TABLE templates ADD COLUMN sent_count INTEGER NOT NULL DEFAULT 0"),
+                ("success_count", "ALTER TABLE templates ADD COLUMN success_count INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                if col_name not in existing_tpl_cols:
                     self._conn.execute(alter_sql)
 
     @staticmethod
@@ -433,32 +505,135 @@ class Database:
     # Templates
     # ------------------------------------------------------------------
 
-    def save_template(self, name: str, body: str, make_active: bool = True) -> dict[str, Any]:
+    def save_template(
+        self,
+        name: str,
+        body: str,
+        make_active: bool = True,
+        category: str = "referral",
+        subject: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
         clean_name = (name or "Default Referral Template").strip()
+        clean_cat = (category or "referral").strip().lower()
+        if clean_cat not in VALID_TEMPLATE_CATEGORIES:
+            clean_cat = "other"
         now = utc_now_iso()
         with self._lock, self._conn:
             if make_active:
                 self._conn.execute("UPDATE templates SET is_active = 0")
 
             existing = self._conn.execute(
-                "SELECT id FROM templates WHERE name = ?",
+                "SELECT id, is_active FROM templates WHERE name = ?",
                 (clean_name,),
             ).fetchone()
             if existing:
+                active_val = 1 if make_active else int(existing["is_active"])
                 self._conn.execute(
-                    "UPDATE templates SET body = ?, is_active = ?, updated_at = ? WHERE id = ?",
-                    (body, 1 if make_active else 0, now, existing["id"]),
+                    """
+                    UPDATE templates
+                    SET body = ?, category = ?, subject = ?, notes = ?, is_active = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (body, clean_cat, str(subject or "").strip(), str(notes or "").strip(), active_val, now, existing["id"]),
                 )
                 tpl_id = existing["id"]
             else:
                 cur = self._conn.execute(
-                    "INSERT INTO templates (name, body, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (clean_name, body, 1 if make_active else 0, now, now),
+                    """
+                    INSERT INTO templates (
+                        name, body, category, subject, notes, is_active, sent_count, success_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    """,
+                    (clean_name, body, clean_cat, str(subject or "").strip(), str(notes or "").strip(), 1 if make_active else 0, now, now),
                 )
                 tpl_id = cur.lastrowid
 
             row = self._conn.execute("SELECT * FROM templates WHERE id = ?", (tpl_id,)).fetchone()
-            return dict(row)
+            return _with_success_rate(dict(row))
+
+    def get_template(self, tpl_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM templates WHERE id = ?", (tpl_id,)).fetchone()
+        return _with_success_rate(dict(row)) if row else None
+
+    def update_template(self, tpl_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_template(tpl_id)
+        if existing is None:
+            return None
+        allowed = {"name", "body", "category", "subject", "notes", "sent_count", "success_count", "is_active"}
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if "name" in filtered:
+            cleaned = str(filtered["name"] or "").strip()
+            if not cleaned:
+                raise ValueError("Template name cannot be empty.")
+            filtered["name"] = cleaned
+        if "category" in filtered:
+            cat = str(filtered["category"] or "referral").strip().lower()
+            filtered["category"] = cat if cat in VALID_TEMPLATE_CATEGORIES else "other"
+        if "sent_count" in filtered:
+            filtered["sent_count"] = max(0, int(filtered["sent_count"] or 0))
+        if "success_count" in filtered:
+            filtered["success_count"] = max(0, int(filtered["success_count"] or 0))
+        if not filtered:
+            return existing
+
+        filtered["updated_at"] = utc_now_iso()
+        with self._lock, self._conn:
+            if filtered.get("is_active"):
+                self._conn.execute("UPDATE templates SET is_active = 0")
+                filtered["is_active"] = 1
+            elif "is_active" in filtered:
+                filtered["is_active"] = 0
+            set_clause = ", ".join(f"{k} = ?" for k in filtered)
+            values = list(filtered.values()) + [tpl_id]
+            try:
+                self._conn.execute(f"UPDATE templates SET {set_clause} WHERE id = ?", values)
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Another template with that name already exists.") from exc
+        return self.get_template(tpl_id)
+
+    def mark_template_outcome(self, tpl_id: int, outcome: str) -> dict[str, Any] | None:
+        existing = self.get_template(tpl_id)
+        if existing is None:
+            return None
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            if outcome == "sent":
+                self._conn.execute(
+                    "UPDATE templates SET sent_count = sent_count + 1, updated_at = ? WHERE id = ?",
+                    (now, tpl_id),
+                )
+            elif outcome == "success":
+                # If user marks a success when sent_count <= success_count, bump sent_count too so rate stays <= 100%
+                self._conn.execute(
+                    """
+                    UPDATE templates SET
+                        success_count = success_count + 1,
+                        sent_count = CASE WHEN sent_count < success_count + 1 THEN success_count + 1 ELSE sent_count END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, tpl_id),
+                )
+            elif outcome == "activate":
+                self._conn.execute("UPDATE templates SET is_active = 0")
+                self._conn.execute(
+                    "UPDATE templates SET is_active = 1, updated_at = ? WHERE id = ?",
+                    (now, tpl_id),
+                )
+            elif outcome == "reset_stats":
+                self._conn.execute(
+                    "UPDATE templates SET sent_count = 0, success_count = 0, updated_at = ? WHERE id = ?",
+                    (now, tpl_id),
+                )
+            else:
+                raise ValueError(f"Unknown template outcome '{outcome}'.")
+        return self.get_template(tpl_id)
+
+    def delete_template(self, tpl_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM templates WHERE id = ?", (tpl_id,))
+            return cur.rowcount > 0
 
     def get_active_template(self) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -468,11 +643,382 @@ class Database:
             row = self._conn.execute(
                 "SELECT * FROM templates ORDER BY updated_at DESC LIMIT 1"
             ).fetchone()
+        return _with_success_rate(dict(row)) if row else None
+
+    def list_templates(self, category: str | None = None) -> list[dict[str, Any]]:
+        if category and category != "all":
+            rows = self._conn.execute(
+                "SELECT * FROM templates WHERE category = ? ORDER BY is_active DESC, updated_at DESC",
+                (category,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM templates ORDER BY is_active DESC, updated_at DESC").fetchall()
+        return [_with_success_rate(dict(r)) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Resume Variants & Success Rate
+    # ------------------------------------------------------------------
+
+    def create_resume(self, data: dict[str, Any]) -> dict[str, Any]:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("Resume name is required.")
+        is_default = 1 if data.get("is_default") else 0
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            if is_default:
+                self._conn.execute("UPDATE resumes SET is_default = 0")
+            cur = self._conn.execute(
+                """
+                INSERT INTO resumes (
+                    name, role_type, version, file_path, file_name, external_url,
+                    notes, sent_count, success_count, is_default, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    str(data.get("role_type") or "General").strip() or "General",
+                    str(data.get("version") or "").strip(),
+                    str(data.get("file_path") or "").strip(),
+                    str(data.get("file_name") or "").strip(),
+                    str(data.get("external_url") or "").strip(),
+                    str(data.get("notes") or "").strip(),
+                    max(0, int(data.get("sent_count") or 0)),
+                    max(0, int(data.get("success_count") or 0)),
+                    is_default,
+                    now,
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid)
+        return self.get_resume(rid)  # type: ignore[return-value]
+
+    def get_resume(self, resume_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM resumes WHERE id = ?", (resume_id,)).fetchone()
+        return _with_success_rate(dict(row)) if row else None
+
+    def list_resumes(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM resumes ORDER BY is_default DESC, updated_at DESC, id DESC"
+        ).fetchall()
+        return [_with_success_rate(dict(r)) for r in rows]
+
+    def update_resume(self, resume_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_resume(resume_id)
+        if existing is None:
+            return None
+        allowed = {
+            "name",
+            "role_type",
+            "version",
+            "file_path",
+            "file_name",
+            "external_url",
+            "notes",
+            "sent_count",
+            "success_count",
+            "is_default",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if "name" in filtered:
+            cleaned = str(filtered["name"] or "").strip()
+            if not cleaned:
+                raise ValueError("Resume name is required.")
+            filtered["name"] = cleaned
+        if "sent_count" in filtered:
+            filtered["sent_count"] = max(0, int(filtered["sent_count"] or 0))
+        if "success_count" in filtered:
+            filtered["success_count"] = max(0, int(filtered["success_count"] or 0))
+        if not filtered:
+            return existing
+        filtered["updated_at"] = utc_now_iso()
+        with self._lock, self._conn:
+            if filtered.get("is_default"):
+                self._conn.execute("UPDATE resumes SET is_default = 0")
+                filtered["is_default"] = 1
+            elif "is_default" in filtered:
+                filtered["is_default"] = 0
+            set_clause = ", ".join(f"{k} = ?" for k in filtered)
+            values = list(filtered.values()) + [resume_id]
+            self._conn.execute(f"UPDATE resumes SET {set_clause} WHERE id = ?", values)
+        return self.get_resume(resume_id)
+
+    def mark_resume_outcome(self, resume_id: int, outcome: str) -> dict[str, Any] | None:
+        existing = self.get_resume(resume_id)
+        if existing is None:
+            return None
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            if outcome == "sent":
+                self._conn.execute(
+                    "UPDATE resumes SET sent_count = sent_count + 1, updated_at = ? WHERE id = ?",
+                    (now, resume_id),
+                )
+            elif outcome == "success":
+                self._conn.execute(
+                    """
+                    UPDATE resumes SET
+                        success_count = success_count + 1,
+                        sent_count = CASE WHEN sent_count < success_count + 1 THEN success_count + 1 ELSE sent_count END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, resume_id),
+                )
+            elif outcome == "set_default":
+                self._conn.execute("UPDATE resumes SET is_default = 0")
+                self._conn.execute(
+                    "UPDATE resumes SET is_default = 1, updated_at = ? WHERE id = ?",
+                    (now, resume_id),
+                )
+            elif outcome == "reset_stats":
+                self._conn.execute(
+                    "UPDATE resumes SET sent_count = 0, success_count = 0, updated_at = ? WHERE id = ?",
+                    (now, resume_id),
+                )
+            else:
+                raise ValueError(f"Unknown resume outcome '{outcome}'.")
+        return self.get_resume(resume_id)
+
+    def delete_resume(self, resume_id: int) -> dict[str, Any] | None:
+        existing = self.get_resume(resume_id)
+        if existing is None:
+            return None
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM resumes WHERE id = ?", (resume_id,))
+        return existing
+
+    # ------------------------------------------------------------------
+    # HR & Recruiters Directory
+    # ------------------------------------------------------------------
+
+    def create_recruiter(self, data: dict[str, Any]) -> dict[str, Any]:
+        full_name = str(data.get("full_name") or "").strip()
+        if not full_name:
+            raise ValueError("Recruiter / HR name is required.")
+        status = str(data.get("status") or "new").strip().lower()
+        if status not in VALID_RECRUITER_STATUSES:
+            status = "new"
+        now = utc_now_iso()
+        tpl_id = int(data["template_id"]) if data.get("template_id") not in (None, "", 0, "0") else None
+        res_id = int(data["resume_id"]) if data.get("resume_id") not in (None, "", 0, "0") else None
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO recruiters (
+                    full_name, role_title, company, email, phone, linkedin_url, location,
+                    status, template_id, resume_id, success_counted, last_contacted_at, notes,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    full_name,
+                    str(data.get("role_title") or "").strip(),
+                    str(data.get("company") or "").strip(),
+                    str(data.get("email") or "").strip(),
+                    str(data.get("phone") or "").strip(),
+                    str(data.get("linkedin_url") or "").strip(),
+                    str(data.get("location") or "").strip(),
+                    status,
+                    tpl_id,
+                    res_id,
+                    data.get("last_contacted_at") or None,
+                    str(data.get("notes") or "").strip(),
+                    now,
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid)
+        return self.get_recruiter(rid)  # type: ignore[return-value]
+
+    def get_recruiter(self, recruiter_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT r.*, t.name AS template_name, rs.name AS resume_name
+            FROM recruiters r
+            LEFT JOIN templates t ON t.id = r.template_id
+            LEFT JOIN resumes rs ON rs.id = r.resume_id
+            WHERE r.id = ?
+            """,
+            (recruiter_id,),
+        ).fetchone()
         return self._row_to_dict(row)
 
-    def list_templates(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM templates ORDER BY is_active DESC, updated_at DESC").fetchall()
+    def list_recruiters(self, status: str | None = None, search: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("r.status = ?")
+            params.append(status)
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            clauses.append(
+                "(r.full_name LIKE ? OR r.company LIKE ? OR r.role_title LIKE ? OR r.email LIKE ? OR r.phone LIKE ? OR r.location LIKE ? OR r.notes LIKE ?)"
+            )
+            params.extend([pattern] * 7)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT r.*, t.name AS template_name, rs.name AS resume_name
+            FROM recruiters r
+            LEFT JOIN templates t ON t.id = r.template_id
+            LEFT JOIN resumes rs ON rs.id = r.resume_id
+            {where_sql}
+            ORDER BY r.updated_at DESC, r.id DESC
+            """,
+            params,
+        ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_recruiter_stats(self) -> dict[str, int]:
+        counts = {s: 0 for s in VALID_RECRUITER_STATUSES}
+        for r in self._conn.execute("SELECT status, COUNT(*) AS cnt FROM recruiters GROUP BY status").fetchall():
+            counts[r["status"]] = int(r["cnt"])
+        return {"total": sum(counts.values()), **counts}
+
+    def update_recruiter(self, recruiter_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_recruiter(recruiter_id)
+        if existing is None:
+            return None
+        allowed = {
+            "full_name",
+            "role_title",
+            "company",
+            "email",
+            "phone",
+            "linkedin_url",
+            "location",
+            "status",
+            "template_id",
+            "resume_id",
+            "last_contacted_at",
+            "notes",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if "full_name" in filtered:
+            cleaned = str(filtered["full_name"] or "").strip()
+            if not cleaned:
+                raise ValueError("Recruiter / HR name is required.")
+            filtered["full_name"] = cleaned
+        if "status" in filtered:
+            st = str(filtered["status"] or "new").strip().lower()
+            if st not in VALID_RECRUITER_STATUSES:
+                raise ValueError(f"Invalid recruiter status '{st}'.")
+            filtered["status"] = st
+        for fk in ("template_id", "resume_id"):
+            if fk in filtered:
+                val = filtered[fk]
+                filtered[fk] = int(val) if val not in (None, "", 0, "0") else None
+        if not filtered:
+            return existing
+        filtered["updated_at"] = utc_now_iso()
+        set_clause = ", ".join(f"{k} = ?" for k in filtered)
+        values = list(filtered.values()) + [recruiter_id]
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE recruiters SET {set_clause} WHERE id = ?", values)
+        return self.get_recruiter(recruiter_id)
+
+    def record_recruiter_send(
+        self,
+        recruiter_id: int,
+        template_id: int | None = None,
+        resume_id: int | None = None,
+        rendered_message: str = "",
+        channel: str = "clipboard",
+    ) -> dict[str, Any] | None:
+        rec = self.get_recruiter(recruiter_id)
+        if rec is None:
+            return None
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE recruiters SET
+                    status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
+                    template_id = COALESCE(?, template_id),
+                    resume_id = COALESCE(?, resume_id),
+                    last_contacted_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (template_id, resume_id, now, now, recruiter_id),
+            )
+            if template_id is not None:
+                self._conn.execute(
+                    "UPDATE templates SET sent_count = sent_count + 1, updated_at = ? WHERE id = ?",
+                    (now, template_id),
+                )
+            if resume_id is not None:
+                self._conn.execute(
+                    "UPDATE resumes SET sent_count = sent_count + 1, updated_at = ? WHERE id = ?",
+                    (now, resume_id),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO send_logs (contact_id, mode, status, message_preview, details, created_at)
+                VALUES (NULL, 'recruiter', 'sent', ?, ?, ?)
+                """,
+                (
+                    rendered_message[:280],
+                    f"Sent to {rec['full_name']} ({rec.get('company') or 'no company'}) via {channel}.",
+                    now,
+                ),
+            )
+        return self.get_recruiter(recruiter_id)
+
+    def record_recruiter_success(self, recruiter_id: int, new_status: str = "replied") -> dict[str, Any] | None:
+        rec = self.get_recruiter(recruiter_id)
+        if rec is None:
+            return None
+        st = new_status if new_status in VALID_RECRUITER_STATUSES else "replied"
+        now = utc_now_iso()
+        already_counted = bool(rec.get("success_counted"))
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE recruiters SET status = ?, success_counted = 1, updated_at = ? WHERE id = ?",
+                (st, now, recruiter_id),
+            )
+            if not already_counted:
+                if rec.get("template_id"):
+                    self._conn.execute(
+                        """
+                        UPDATE templates SET
+                            success_count = success_count + 1,
+                            sent_count = CASE WHEN sent_count < success_count + 1 THEN success_count + 1 ELSE sent_count END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, rec["template_id"]),
+                    )
+                if rec.get("resume_id"):
+                    self._conn.execute(
+                        """
+                        UPDATE resumes SET
+                            success_count = success_count + 1,
+                            sent_count = CASE WHEN sent_count < success_count + 1 THEN success_count + 1 ELSE sent_count END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, rec["resume_id"]),
+                    )
+            self._conn.execute(
+                """
+                INSERT INTO send_logs (contact_id, mode, status, message_preview, details, created_at)
+                VALUES (NULL, 'recruiter', ?, ?, ?, ?)
+                """,
+                (
+                    "accepted",
+                    rec["full_name"][:280],
+                    f"Marked {rec['full_name']} as {st}" + (" (success rate updated)." if not already_counted else " (already counted)."),
+                    now,
+                ),
+            )
+        return self.get_recruiter(recruiter_id)
+
+    def delete_recruiter(self, recruiter_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM recruiters WHERE id = ?", (recruiter_id,))
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Logs & Stats
@@ -549,6 +1095,41 @@ class Database:
                 (flag_val, reason, now, profile_url),
             )
         return c1.rowcount + c2.rowcount
+
+    def list_custom_flags(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT id, name, created_at FROM custom_flags ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def add_custom_flag(self, name: str) -> tuple[str, dict[str, Any]]:
+        cleaned = " ".join(str(name or "").split()).strip()
+        if not cleaned:
+            raise ValueError("Flag name cannot be empty.")
+        if len(cleaned) > 60:
+            raise ValueError("Custom flag name must be 60 characters or fewer.")
+
+        for default_name in DEFAULT_FLAGS:
+            if default_name.lower() == cleaned.lower():
+                return "exists", {"id": None, "name": default_name, "is_default": True}
+
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT id, name, created_at FROM custom_flags WHERE name = ? COLLATE NOCASE",
+                (cleaned,),
+            ).fetchone()
+            if existing is not None:
+                return "exists", dict(existing)
+
+            now = utc_now_iso()
+            cur = self._conn.execute(
+                "INSERT INTO custom_flags (name, created_at) VALUES (?, ?)",
+                (cleaned, now),
+            )
+            return "created", {"id": int(cur.lastrowid), "name": cleaned, "created_at": now}
+
+    def delete_custom_flag(self, flag_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM custom_flags WHERE id = ?", (flag_id,))
+            return cur.rowcount > 0
 
     def set_follow_by_url(self, profile_url: str, follow_status: str, followed_at: str | None = None) -> int:
         now = utc_now_iso()

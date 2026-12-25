@@ -9,6 +9,7 @@ import json
 import mimetypes
 import re
 import threading
+import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,7 +18,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .config import PROJECT_ROOT, AppConfig, save_config
-from .database import Database
+from .database import DEFAULT_FLAGS, Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .network_insights import NetworkInsightsController, NetworkInsightsDB
 from .runner import OutreachRunner
@@ -44,6 +45,69 @@ CONNECTION_ID_RE = re.compile(r"^/api/connections/(\d+)$")
 CONNECTION_QUEUE_REF_RE = re.compile(r"^/api/connections/(\d+)/queue-referral$")
 INSIGHTS_PERSON_ID_RE = re.compile(r"^/api/insights/people/(\d+)$")
 INSIGHTS_FETCH_ONE_RE = re.compile(r"^/api/insights/people/(\d+)/fetch$")
+FLAG_ID_RE = re.compile(r"^/api/flags/(\d+)$")
+TEMPLATE_ID_RE = re.compile(r"^/api/templates/(\d+)$")
+TEMPLATE_ACTION_RE = re.compile(r"^/api/templates/(\d+)/(mark|copy)$")
+RESUME_ID_RE = re.compile(r"^/api/resumes/(\d+)$")
+RESUME_ACTION_RE = re.compile(r"^/api/resumes/(\d+)/(mark|file)$")
+RECRUITER_ID_RE = re.compile(r"^/api/recruiters/(\d+)$")
+RECRUITER_ACTION_RE = re.compile(r"^/api/recruiters/(\d+)/(send|mark-success)$")
+
+ALLOWED_RESUME_EXTENSIONS = {".pdf", ".doc", ".docx", ".txt", ".rtf"}
+MAX_RESUME_BYTES = 10 * 1024 * 1024
+
+
+def _save_resume_upload(resumes_dir: Path, filename: str, content_b64: str) -> tuple[str, str]:
+    """Validate and save a resume file safely under resumes_dir. Returns (rel_file_name, original_name)."""
+    orig = Path(str(filename or "resume.pdf")).name.strip() or "resume.pdf"
+    ext = Path(orig).suffix.lower()
+    if ext not in ALLOWED_RESUME_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_RESUME_EXTENSIONS))
+        raise ValueError(f"Unsupported resume file type '{ext or 'none'}'. Allowed: {allowed}")
+    raw = base64.b64decode(content_b64)
+    if len(raw) > MAX_RESUME_BYTES:
+        raise ValueError("Resume file exceeds 10 MB limit.")
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(orig).stem).strip("._") or "resume"
+    stored_name = f"{uuid.uuid4().hex[:12]}_{safe_stem[:60]}{ext}"
+    resumes_dir.mkdir(parents=True, exist_ok=True)
+    target = (resumes_dir / stored_name).resolve()
+    if not str(target).startswith(str(resumes_dir.resolve())):
+        raise ValueError("Invalid resume file path.")
+    target.write_bytes(raw)
+    return stored_name, orig
+
+
+def _safe_external_url(raw_url: str) -> str:
+    val = str(raw_url or "").strip()
+    if not val:
+        return ""
+    if not val.lower().startswith(("https://", "http://")):
+        raise ValueError("Resume link must start with https:// or http://")
+    return val
+
+
+def _recruiters_to_csv_bytes(rows: list[dict[str, Any]]) -> bytes:
+    columns = [
+        "id",
+        "full_name",
+        "role_title",
+        "company",
+        "email",
+        "phone",
+        "linkedin_url",
+        "location",
+        "status",
+        "template_name",
+        "resume_name",
+        "last_contacted_at",
+        "notes",
+        "created_at",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8-sig")
 
 
 class RunController:
@@ -758,6 +822,75 @@ def _make_handler(ctx: AppContext):
                     self.wfile.write(data)
                     return
 
+                if path == "/api/flags":
+                    self._send_json(
+                        {
+                            "defaults": list(DEFAULT_FLAGS),
+                            "flags": ctx.db.list_custom_flags(),
+                        }
+                    )
+                    return
+
+                if path == "/api/templates":
+                    category = query.get("category", ["all"])[0]
+                    self._send_json(
+                        {
+                            "templates": ctx.db.list_templates(category=category),
+                            "active": ctx.db.get_active_template(),
+                        }
+                    )
+                    return
+
+                if path == "/api/resumes":
+                    self._send_json({"resumes": ctx.db.list_resumes()})
+                    return
+
+                res_act_match = RESUME_ACTION_RE.match(path)
+                if res_act_match and res_act_match.group(2) == "file":
+                    rid = int(res_act_match.group(1))
+                    resume = ctx.db.get_resume(rid)
+                    if not resume or not resume.get("file_path"):
+                        self._send_error_json("No uploaded file for this resume.", status=HTTPStatus.NOT_FOUND)
+                        return
+                    resumes_dir = (ctx.db.db_path.parent / "resumes").resolve()
+                    target = (resumes_dir / Path(resume["file_path"]).name).resolve()
+                    if not str(target).startswith(str(resumes_dir)) or not target.is_file():
+                        self._send_error_json("Resume file not found on disk.", status=HTTPStatus.NOT_FOUND)
+                        return
+                    content = target.read_bytes()
+                    mime_type, _ = mimetypes.guess_type(str(target))
+                    dl_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", resume.get("file_name") or target.name)
+                    disposition = "inline" if target.suffix.lower() in (".pdf", ".txt") else "attachment"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime_type or "application/octet-stream")
+                    self.send_header("Content-Disposition", f'{disposition}; filename="{dl_name}"')
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+
+                if path == "/api/recruiters":
+                    status_filter = query.get("status", ["all"])[0]
+                    search = query.get("search", [""])[0]
+                    self._send_json(
+                        {
+                            "recruiters": ctx.db.list_recruiters(status=status_filter, search=search),
+                            "stats": ctx.db.get_recruiter_stats(),
+                        }
+                    )
+                    return
+
+                if path == "/api/recruiters/export":
+                    rows = ctx.db.list_recruiters()
+                    data = _recruiters_to_csv_bytes(rows)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="hr_recruiters.csv"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 if path == "/api/export":
                     rows = ctx.db.list_contacts(limit=100000)
                     data = _contacts_to_csv_bytes(rows)
@@ -1135,6 +1268,153 @@ def _make_handler(ctx: AppContext):
                     self._send_json({"summary": summary, "stats": ctx.insights_db.get_stats()})
                     return
 
+                if path == "/api/flags":
+                    body = self._read_json()
+                    outcome, flag = ctx.db.add_custom_flag(str(body.get("name") or ""))
+                    self._send_json(
+                        {
+                            "status": outcome,
+                            "flag": flag,
+                            "defaults": list(DEFAULT_FLAGS),
+                            "flags": ctx.db.list_custom_flags(),
+                        }
+                    )
+                    return
+
+                if path == "/api/templates":
+                    body = self._read_json()
+                    tpl = ctx.db.save_template(
+                        name=str(body.get("name") or "").strip(),
+                        body=str(body.get("body") or ""),
+                        make_active=bool(body.get("make_active", False)),
+                        category=str(body.get("category") or "recruiter"),
+                        subject=str(body.get("subject") or ""),
+                        notes=str(body.get("notes") or ""),
+                    )
+                    self._send_json({"template": tpl, "templates": ctx.db.list_templates()})
+                    return
+
+                tpl_act_match = TEMPLATE_ACTION_RE.match(path)
+                if tpl_act_match:
+                    tid = int(tpl_act_match.group(1))
+                    action = tpl_act_match.group(2)
+                    if action == "copy":
+                        tpl = ctx.db.get_template(tid)
+                        if not tpl:
+                            self._send_error_json("Template not found", status=HTTPStatus.NOT_FOUND)
+                            return
+                        copied, backend = copy_to_clipboard(tpl["body"])
+                        self._send_json({"copied": copied, "clipboard_backend": backend, "template": tpl})
+                        return
+                    body = self._read_json()
+                    tpl = ctx.db.mark_template_outcome(tid, str(body.get("outcome") or ""))
+                    if not tpl:
+                        self._send_error_json("Template not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"template": tpl, "templates": ctx.db.list_templates()})
+                    return
+
+                if path == "/api/resumes":
+                    body = self._read_json()
+                    file_path = ""
+                    file_name = ""
+                    if body.get("content_b64"):
+                        resumes_dir = ctx.db.db_path.parent / "resumes"
+                        file_path, file_name = _save_resume_upload(
+                            resumes_dir,
+                            str(body.get("file_name") or "resume.pdf"),
+                            str(body["content_b64"]),
+                        )
+                    resume = ctx.db.create_resume(
+                        {
+                            "name": body.get("name"),
+                            "role_type": body.get("role_type") or "General",
+                            "version": body.get("version") or "",
+                            "file_path": file_path,
+                            "file_name": file_name,
+                            "external_url": _safe_external_url(body.get("external_url") or ""),
+                            "notes": body.get("notes") or "",
+                            "sent_count": body.get("sent_count") or 0,
+                            "success_count": body.get("success_count") or 0,
+                            "is_default": bool(body.get("is_default", False)),
+                        }
+                    )
+                    self._send_json({"resume": resume, "resumes": ctx.db.list_resumes()})
+                    return
+
+                res_act_match = RESUME_ACTION_RE.match(path)
+                if res_act_match and res_act_match.group(2) == "mark":
+                    rid = int(res_act_match.group(1))
+                    body = self._read_json()
+                    resume = ctx.db.mark_resume_outcome(rid, str(body.get("outcome") or ""))
+                    if not resume:
+                        self._send_error_json("Resume not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"resume": resume, "resumes": ctx.db.list_resumes()})
+                    return
+
+                if path == "/api/recruiters":
+                    body = self._read_json()
+                    li_url = str(body.get("linkedin_url") or "").strip()
+                    if li_url:
+                        li_url = normalize_linkedin_url(li_url)
+                    rec = ctx.db.create_recruiter(
+                        {
+                            **body,
+                            "linkedin_url": li_url,
+                        }
+                    )
+                    self._send_json({"recruiter": rec, "stats": ctx.db.get_recruiter_stats()})
+                    return
+
+                rec_act_match = RECRUITER_ACTION_RE.match(path)
+                if rec_act_match:
+                    rid = int(rec_act_match.group(1))
+                    action = rec_act_match.group(2)
+                    body = self._read_json()
+                    if action == "send":
+                        rendered_msg = str(body.get("rendered_message") or "")
+                        copied = False
+                        backend = ""
+                        if body.get("copy", True) and rendered_msg:
+                            copied, backend = copy_to_clipboard(rendered_msg)
+                        tpl_id = int(body["template_id"]) if body.get("template_id") not in (None, "", 0, "0") else None
+                        res_id = int(body["resume_id"]) if body.get("resume_id") not in (None, "", 0, "0") else None
+                        rec = ctx.db.record_recruiter_send(
+                            rid,
+                            template_id=tpl_id,
+                            resume_id=res_id,
+                            rendered_message=rendered_msg,
+                            channel=str(body.get("channel") or "clipboard"),
+                        )
+                        if not rec:
+                            self._send_error_json("Recruiter not found", status=HTTPStatus.NOT_FOUND)
+                            return
+                        self._send_json(
+                            {
+                                "recruiter": rec,
+                                "copied": copied,
+                                "clipboard_backend": backend,
+                                "stats": ctx.db.get_recruiter_stats(),
+                                "templates": ctx.db.list_templates(),
+                                "resumes": ctx.db.list_resumes(),
+                            }
+                        )
+                        return
+                    rec = ctx.db.record_recruiter_success(rid, str(body.get("status") or "replied"))
+                    if not rec:
+                        self._send_error_json("Recruiter not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json(
+                        {
+                            "recruiter": rec,
+                            "stats": ctx.db.get_recruiter_stats(),
+                            "templates": ctx.db.list_templates(),
+                            "resumes": ctx.db.list_resumes(),
+                        }
+                    )
+                    return
+
                 if path == "/api/profile/flag":
                     body = self._read_json()
                     url = normalize_linkedin_url(body.get("profile_url"))
@@ -1288,9 +1568,18 @@ def _make_handler(ctx: AppContext):
                     tpl = ctx.db.save_template(
                         name=str(body.get("name") or "Default Referral Draft"),
                         body=str(body.get("body") or ""),
-                        make_active=True,
+                        make_active=bool(body.get("make_active", True)),
+                        category=str(body.get("category") or "referral"),
+                        subject=str(body.get("subject") or ""),
+                        notes=str(body.get("notes") or ""),
                     )
-                    self._send_json({"template": tpl, "placeholders": extract_placeholders(tpl["body"])})
+                    self._send_json(
+                        {
+                            "template": tpl,
+                            "templates": ctx.db.list_templates(),
+                            "placeholders": extract_placeholders(tpl["body"]),
+                        }
+                    )
                     return
 
                 if path == "/api/config":
@@ -1314,6 +1603,68 @@ def _make_handler(ctx: AppContext):
 
         def do_PATCH(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            tpl_match = TEMPLATE_ID_RE.match(parsed.path)
+            if tpl_match:
+                tid = int(tpl_match.group(1))
+                try:
+                    body = self._read_json()
+                    updated = ctx.db.update_template(tid, body)
+                    if updated is None:
+                        self._send_error_json("Template not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"template": updated, "templates": ctx.db.list_templates()})
+                except ValueError as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            res_match = RESUME_ID_RE.match(parsed.path)
+            if res_match:
+                rid = int(res_match.group(1))
+                try:
+                    body = self._read_json()
+                    if "external_url" in body:
+                        body["external_url"] = _safe_external_url(body.get("external_url") or "")
+                    if body.get("content_b64"):
+                        resumes_dir = ctx.db.db_path.parent / "resumes"
+                        fp, fn = _save_resume_upload(
+                            resumes_dir,
+                            str(body.get("file_name") or "resume.pdf"),
+                            str(body["content_b64"]),
+                        )
+                        body["file_path"] = fp
+                        body["file_name"] = fn
+                    updated = ctx.db.update_resume(rid, body)
+                    if updated is None:
+                        self._send_error_json("Resume not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"resume": updated, "resumes": ctx.db.list_resumes()})
+                except ValueError as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            rec_match = RECRUITER_ID_RE.match(parsed.path)
+            if rec_match:
+                rid = int(rec_match.group(1))
+                try:
+                    body = self._read_json()
+                    if "linkedin_url" in body:
+                        li = str(body.get("linkedin_url") or "").strip()
+                        body["linkedin_url"] = normalize_linkedin_url(li) if li else ""
+                    updated = ctx.db.update_recruiter(rid, body)
+                    if updated is None:
+                        self._send_error_json("Recruiter not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"recruiter": updated, "stats": ctx.db.get_recruiter_stats()})
+                except ValueError as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
             conn_match = CONNECTION_ID_RE.match(parsed.path)
             if conn_match:
                 rid = int(conn_match.group(1))
@@ -1381,6 +1732,57 @@ def _make_handler(ctx: AppContext):
 
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            tpl_match = TEMPLATE_ID_RE.match(parsed.path)
+            if tpl_match:
+                tid = int(tpl_match.group(1))
+                deleted = ctx.db.delete_template(tid)
+                if not deleted:
+                    self._send_error_json("Template not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "templates": ctx.db.list_templates(), "active": ctx.db.get_active_template()})
+                return
+
+            res_match = RESUME_ID_RE.match(parsed.path)
+            if res_match:
+                rid = int(res_match.group(1))
+                removed = ctx.db.delete_resume(rid)
+                if removed is None:
+                    self._send_error_json("Resume not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                if removed.get("file_path"):
+                    resumes_dir = (ctx.db.db_path.parent / "resumes").resolve()
+                    target = (resumes_dir / Path(removed["file_path"]).name).resolve()
+                    if str(target).startswith(str(resumes_dir)) and target.is_file():
+                        target.unlink(missing_ok=True)
+                self._send_json({"deleted": True, "resumes": ctx.db.list_resumes()})
+                return
+
+            rec_match = RECRUITER_ID_RE.match(parsed.path)
+            if rec_match:
+                rid = int(rec_match.group(1))
+                deleted = ctx.db.delete_recruiter(rid)
+                if not deleted:
+                    self._send_error_json("Recruiter not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "stats": ctx.db.get_recruiter_stats()})
+                return
+
+            flag_match = FLAG_ID_RE.match(parsed.path)
+            if flag_match:
+                fid = int(flag_match.group(1))
+                deleted = ctx.db.delete_custom_flag(fid)
+                if not deleted:
+                    self._send_error_json("Custom flag not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(
+                    {
+                        "deleted": True,
+                        "defaults": list(DEFAULT_FLAGS),
+                        "flags": ctx.db.list_custom_flags(),
+                    }
+                )
+                return
+
             conn_match = CONNECTION_ID_RE.match(parsed.path)
             if conn_match:
                 rid = int(conn_match.group(1))
