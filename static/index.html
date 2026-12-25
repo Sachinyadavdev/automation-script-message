@@ -18,17 +18,22 @@
       </div>
 
       <div class="topbar-actions">
-        <span id="session-topbar-badge" class="pill pill-muted">Account: Checking…</span>
-        <button id="btn-top-login" class="btn btn-primary btn-sm hidden">Login</button>
-        <button id="btn-top-logout" class="btn btn-secondary btn-sm hidden">Logout</button>
-        <span id="quota-pill" class="pill pill-info">Today: 0 / 15</span>
-        <span id="pw-pill" class="pill pill-muted">Playwright: Checking…</span>
-        <button id="btn-load-sample" class="btn btn-secondary" title="Load sample contacts to try the app">Load Sample</button>
-        <label class="btn btn-secondary file-btn">
-          Import CSV / XLSX
-          <input id="file-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
-        </label>
-        <a href="/api/export" class="btn btn-secondary">Export CSV</a>
+        <div class="topbar-cluster">
+          <span id="session-topbar-badge" class="pill pill-muted">Account: Checking…</span>
+          <button id="btn-top-login" class="btn btn-primary btn-sm hidden">Login</button>
+          <button id="btn-top-logout" class="btn btn-ghost btn-sm hidden">Logout</button>
+          <span id="quota-pill" class="pill pill-info">Today: 0 / 15</span>
+          <span id="pw-pill" class="pill pill-muted">Playwright: Checking…</span>
+        </div>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <div class="topbar-cluster">
+          <button id="btn-load-sample" class="btn btn-ghost btn-sm" title="Load sample contacts to try the app">Load Sample</button>
+          <label class="btn btn-secondary btn-sm file-btn">
+            Import CSV / XLSX
+            <input id="file-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
+          </label>
+          <a href="/api/export" class="btn btn-secondary btn-sm">Export CSV</a>
+        </div>
       </div>
     </header>
 
@@ -226,36 +231,44 @@
         </div>
       </section>
 
-      <div class="toolbar">
-        <div class="toolbar-left">
-          <input id="conn-search-input" type="search" class="input search-input" placeholder="Search name, company, URL…" />
-          <select id="conn-status-filter" class="input select-sm">
-            <option value="all">All statuses</option>
-            <option value="pending">Pending invite</option>
-            <option value="sent">Invites sent</option>
-            <option value="accepted">Accepted (new)</option>
-            <option value="ready_for_referral">Ready for referral</option>
-            <option value="referral_queued">Referral queued</option>
-            <option value="referral_sent">Referral sent</option>
-            <option value="already_connected">Already connected</option>
-            <option value="already_pending">Already pending</option>
-            <option value="failed_or_skipped">Failed / Skipped</option>
-            <option value="skipped">Skipped only</option>
-            <option value="failed">Failed only</option>
-          </select>
-          <button id="btn-discover-conn" class="btn btn-secondary">Auto-Scroll &amp; Scrape</button>
-          <button id="btn-add-conn" class="btn btn-secondary">+ Add Profile URL(s)</button>
-          <label class="btn btn-secondary file-btn">
-            Import CSV / XLSX
-            <input id="file-conn-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
-          </label>
-          <button id="btn-conn-reset-failed" class="btn btn-secondary">Reset Failed</button>
-          <button id="btn-conn-reset-skipped" class="btn btn-secondary">Reset Skipped</button>
-          <a href="/api/connections/export" class="btn btn-secondary">Export Log CSV</a>
+      <div class="toolbar-card">
+        <div class="toolbar-row">
+          <div class="toolbar-left">
+            <input id="conn-search-input" type="search" class="input search-input" placeholder="Search name, company, URL…" />
+            <select id="conn-status-filter" class="input select-sm">
+              <option value="all">All statuses</option>
+              <option value="pending">Pending invite</option>
+              <option value="sent">Invites sent</option>
+              <option value="accepted">Accepted (new)</option>
+              <option value="ready_for_referral">Ready for referral</option>
+              <option value="referral_queued">Referral queued</option>
+              <option value="referral_sent">Referral sent</option>
+              <option value="already_connected">Already connected</option>
+              <option value="already_pending">Already pending</option>
+              <option value="failed_or_skipped">Failed / Skipped</option>
+              <option value="skipped">Skipped only</option>
+              <option value="failed">Failed only</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <button id="btn-queue-accepted" class="btn btn-secondary btn-sm">Queue Accepted for Referral</button>
+            <button id="btn-start-connect" class="btn btn-primary btn-sm">Send Connection Requests</button>
+          </div>
         </div>
-        <div class="toolbar-right">
-          <button id="btn-queue-accepted" class="btn btn-secondary">Queue Accepted for Referral</button>
-          <button id="btn-start-connect" class="btn btn-primary">Send Connection Requests</button>
+        <div class="toolbar-subrow">
+          <div class="toolbar-left">
+            <button id="btn-discover-conn" class="btn btn-secondary btn-sm">Auto-Scroll &amp; Scrape</button>
+            <button id="btn-add-conn" class="btn btn-secondary btn-sm">+ Add Profile URL(s)</button>
+            <label class="btn btn-secondary btn-sm file-btn">
+              Import CSV / XLSX
+              <input id="file-conn-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
+            </label>
+          </div>
+          <div class="toolbar-right">
+            <button id="btn-conn-reset-failed" class="btn btn-ghost btn-sm">Reset Failed</button>
+            <button id="btn-conn-reset-skipped" class="btn btn-ghost btn-sm">Reset Skipped</button>
+            <a href="/api/connections/export" class="btn btn-ghost btn-sm">Export Log CSV</a>
+          </div>
         </div>
       </div>
 
@@ -344,29 +357,33 @@
         </div>
       </div>
 
-      <section class="card" style="margin-bottom:12px;padding:12px 16px;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+      <section class="card ni-control-card">
+        <div class="ni-control-row">
+          <div class="ni-control-group">
+            <span class="control-label">Lists</span>
             <button id="btn-ni-load-connections" class="btn btn-primary btn-sm">Load All Connections</button>
             <button id="btn-ni-load-followers" class="btn btn-secondary btn-sm">Load All Followers</button>
-            <span class="muted">List limit:</span>
+            <span class="muted">Limit</span>
             <input id="ni-list-limit" class="input quota-input" type="number" min="10" max="5000" value="250" title="Max profiles to scroll & load per run" />
-            <span class="muted">|</span>
+          </div>
+          <span class="inline-divider" aria-hidden="true"></span>
+          <div class="ni-control-group">
+            <span class="control-label">Contact Info</span>
             <button id="btn-ni-enrich" class="btn btn-secondary btn-sm">Load Contact Details</button>
-            <span class="muted">Batch:</span>
+            <span class="muted">Batch</span>
             <input id="ni-enrich-limit" class="input quota-input" type="number" min="1" max="200" value="20" title="How many profiles to check for email/phone/location" />
           </div>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+          <div class="ni-control-group ni-control-end">
             <label class="btn btn-secondary btn-sm file-btn">
               Import CSV
               <input id="file-ni-import" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" hidden />
             </label>
-            <a id="link-ni-export" href="/api/insights/export?relation=all" class="btn btn-secondary btn-sm">Export CSV</a>
+            <a id="link-ni-export" href="/api/insights/export?relation=all" class="btn btn-ghost btn-sm">Export CSV</a>
             <button id="btn-ni-clear" class="btn btn-ghost btn-sm" title="Clear all stored My Network &amp; Contacts data">Clear</button>
           </div>
         </div>
-        <p class="muted" style="margin:8px 0 0;">
-          Stored in a separate database (<code>data/network_insights.db</code>) so it never affects your Outreach Queue or Connection Requests. Email &amp; phone are only visible on LinkedIn when a 1st-degree connection shares them in their Contact Info.
+        <p class="ni-helper-note">
+          Isolated in <code>data/network_insights.db</code> — email and phone are shown only when a 1st-degree connection shares them on LinkedIn.
         </p>
       </section>
 
