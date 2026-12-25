@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .analytics import build_dashboard_analytics
 from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import DEFAULT_FLAGS, Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
@@ -640,6 +641,11 @@ def _make_handler(ctx: AppContext):
             query = parse_qs(parsed.query)
 
             try:
+                if path == "/api/dashboard":
+                    days = min(60, max(7, int(query.get("days", ["14"])[0])))
+                    self._send_json(build_dashboard_analytics(ctx.db, ctx.insights_db, ctx.config, days=days))
+                    return
+
                 if path == "/api/state":
                     tpl = ctx.db.get_active_template()
                     tpl_body = tpl["body"] if tpl else ""

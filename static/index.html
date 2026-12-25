@@ -77,7 +77,8 @@
     </div>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="queue">Outreach Queue</button>
+      <button class="tab active" data-tab="dashboard">Dashboard</button>
+      <button class="tab" data-tab="queue">Outreach Queue</button>
       <button class="tab" data-tab="connect">Connection Requests</button>
       <button class="tab" data-tab="network">My Network &amp; Contacts</button>
       <button class="tab" data-tab="draft">Message Draft</button>
@@ -86,8 +87,168 @@
       <button class="tab" data-tab="logs">Activity Log</button>
     </nav>
 
+    <!-- TAB 0: CENTRALIZED STRATEGY DASHBOARD -->
+    <main class="tab-panel active" id="panel-dashboard">
+      <div class="dash-topbar">
+        <div>
+          <h2 style="margin:0;font-size:19px;letter-spacing:-0.02em;">Strategy &amp; Analytics Command Center</h2>
+          <p class="muted" id="dash-updated-at" style="margin:2px 0 0;">Live snapshot across Outreach, Connection Requests, Network Contacts, Templates, Resumes, and Recruiters.</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="dash-days-select" class="input select-sm" title="Activity chart time range">
+            <option value="7">Last 7 days</option>
+            <option value="14" selected>Last 14 days</option>
+            <option value="30">Last 30 days</option>
+          </select>
+          <button type="button" id="btn-dash-refresh" class="btn btn-secondary btn-sm">Refresh Analytics</button>
+        </div>
+      </div>
+
+      <section class="dash-kpi-grid" id="dash-kpi-grid">
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="queue">
+          <span class="stat-label">Referrals Sent</span>
+          <span class="stat-value accent-green" id="dk-outreach-sent">0</span>
+          <span class="dash-kpi-sub" id="dk-outreach-sub">0 pending · 0/0 today</span>
+        </button>
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="connect">
+          <span class="stat-label">Invite Accept Rate</span>
+          <span class="stat-value accent-blue" id="dk-accept-rate">0%</span>
+          <span class="dash-kpi-sub" id="dk-accept-sub">0 / 0 accepted</span>
+        </button>
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="network">
+          <span class="stat-label">Network Reach</span>
+          <span class="stat-value" id="dk-network-reach">0</span>
+          <span class="dash-kpi-sub" id="dk-network-sub">0 emails · 0 phones</span>
+        </button>
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="library">
+          <span class="stat-label">Recruiter Response</span>
+          <span class="stat-value accent-amber" id="dk-rec-rate">0%</span>
+          <span class="dash-kpi-sub" id="dk-rec-sub">0 active / 0 tracked</span>
+        </button>
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="draft">
+          <span class="stat-label">Best Template</span>
+          <span class="stat-value accent-green dash-kpi-text" id="dk-best-tpl">—</span>
+          <span class="dash-kpi-sub" id="dk-best-tpl-sub">Start logging sends</span>
+        </button>
+        <button type="button" class="stat-card dash-kpi" data-jump-tab="library">
+          <span class="stat-label">Best Resume</span>
+          <span class="stat-value accent-blue dash-kpi-text" id="dk-best-res">—</span>
+          <span class="dash-kpi-sub" id="dk-best-res-sub">Start logging sends</span>
+        </button>
+      </section>
+
+      <section class="dash-main-grid">
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Combined Activity Trend</h3>
+              <p class="muted">Daily Referral DMs, Connection Invites, and Recruiter Sends (UTC).</p>
+            </div>
+            <div class="dash-legend">
+              <span><i class="legend-dot dot-green"></i>Referrals</span>
+              <span><i class="legend-dot dot-blue"></i>Invites</span>
+              <span><i class="legend-dot dot-amber"></i>Recruiters</span>
+            </div>
+          </div>
+          <div id="dash-activity-chart" class="dash-chart"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Strategic Action Items</h3>
+              <p class="muted">Auto-generated priorities based on your live data.</p>
+            </div>
+          </div>
+          <div id="dash-insights-list" class="dash-insights"></div>
+        </div>
+      </section>
+
+      <section class="dash-two-col">
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>End-to-End Job Search Funnel</h3>
+              <p class="muted">Conversion across every outreach channel.</p>
+            </div>
+            <span class="pill pill-info" id="dash-flagged-followed">0 flagged · 0 followed</span>
+          </div>
+          <div id="dash-funnel-list" class="funnel-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Data Health &amp; Sync Status</h3>
+              <p class="muted">Overlap between Outreach Queue and My Network &amp; Contacts.</p>
+            </div>
+            <button type="button" id="btn-dash-sync" class="btn btn-secondary btn-sm">Sync Data</button>
+          </div>
+          <div id="dash-sync-health" class="dash-health-grid"></div>
+        </div>
+      </section>
+
+      <section class="dash-two-col">
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Template Success Leaderboard</h3>
+              <p class="muted">Highest-converting drafts ranked by success rate.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-jump-tab="draft">Manage →</button>
+          </div>
+          <div id="dash-tpl-leaderboard" class="dash-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Resume Variant Leaderboard</h3>
+              <p class="muted">Compare shortlist / reply rate across resume types.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-jump-tab="library">Manage →</button>
+          </div>
+          <div id="dash-res-leaderboard" class="dash-list"></div>
+        </div>
+      </section>
+
+      <section class="dash-two-col">
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Top Target Companies</h3>
+              <p class="muted">Companies with the strongest network coverage across your contacts.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Company</th>
+                  <th>Contacts</th>
+                  <th>DMs Sent</th>
+                  <th>Coverage</th>
+                </tr>
+              </thead>
+              <tbody id="dash-companies-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h3>Flag &amp; Tag Breakdown</h3>
+              <p class="muted">Deduplicated leads across all tabs by flag label.</p>
+            </div>
+          </div>
+          <div id="dash-flags-list" class="dash-list"></div>
+        </div>
+      </section>
+    </main>
+
     <!-- TAB 1: OUTREACH QUEUE -->
-    <main class="tab-panel active" id="panel-queue">
+    <main class="tab-panel" id="panel-queue">
       <div class="toolbar">
         <div class="toolbar-left">
           <input id="search-input" type="search" class="input search-input" placeholder="Search name, company, role, URL…" />
@@ -1202,6 +1363,7 @@
   <script src="/app.js"></script>
   <script src="/network_insights.js"></script>
   <script src="/library.js"></script>
+  <script src="/dashboard.js"></script>
   <script src="/session.js"></script>
 </body>
 </html>
