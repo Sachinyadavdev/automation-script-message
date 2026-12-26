@@ -66,6 +66,20 @@ SEND_BUTTON_RELATIVE_SELECTORS = [
     "button[type='submit']:has-text('Send')",
 ]
 
+ATTACH_BUTTON_RELATIVE_SELECTORS = [
+    "button[aria-label*='Attach a file' i]",
+    "button[aria-label*='Attach file' i]",
+    "button.msg-form__attach-button",
+    "button[aria-label*='Attach' i]",
+]
+
+ATTACHMENT_PREVIEW_SELECTORS = [
+    ".msg-form__attachments",
+    ".msg-form__attachment-preview",
+    "[data-test-msg-attachment]",
+    ".msg-s-message-list-attachment",
+]
+
 
 def _extract_profile_slug(url: str) -> str:
     path = urlparse(url or "").path.strip("/").lower()
@@ -221,6 +235,7 @@ class PlaywrightSender:
         confirm_before_send: bool = True,
         draft_only: bool = False,
         confirm_callback: ConfirmCallback | None = None,
+        attachment_path: Path | str | None = None,
     ) -> None:
         self.profile_dir = Path(profile_dir)
         self.screenshots_dir = Path(screenshots_dir)
@@ -228,6 +243,7 @@ class PlaywrightSender:
         self.confirm_before_send = confirm_before_send
         self.draft_only = draft_only
         self.confirm_callback = confirm_callback
+        self.attachment_path = Path(attachment_path) if attachment_path else None
 
         self._pw = None
         self._context = None
@@ -450,6 +466,92 @@ class PlaywrightSender:
                 self._page.keyboard.press("Shift+Enter")
                 time.sleep(random.uniform(0.04, 0.12))
 
+    def _find_document_file_input(self, container):
+        """Return a document-capable <input type='file'> inside the chat container, skipping image-only inputs."""
+        inputs = container.locator("input[type='file']")
+        try:
+            count = min(inputs.count(), 6)
+        except Exception:
+            return None
+        fallback = None
+        for idx in range(count):
+            inp = inputs.nth(idx)
+            try:
+                accept = (inp.get_attribute("accept") or "").lower()
+            except Exception:
+                accept = ""
+            if any(tok in accept for tok in (".pdf", ".doc", "application/", "document")):
+                return inp
+            if accept and "image" in accept and ".pdf" not in accept and ".doc" not in accept:
+                continue
+            if fallback is None:
+                fallback = inp
+        return fallback
+
+    def _attach_resume_file(self, container, file_path: Path) -> tuple[bool, str]:
+        """Attach a resume file strictly inside the verified chat container."""
+        assert self._page is not None
+        if not file_path.is_file():
+            return False, f"Resume file not found: {file_path}"
+
+        attached = False
+        # Strategy 1: set directly on existing document file input (avoids OS dialog)
+        file_input = self._find_document_file_input(container)
+        if file_input is not None:
+            try:
+                file_input.set_input_files(str(file_path))
+                attached = True
+            except Exception:
+                attached = False
+
+        # Strategy 2: click the document attach button using Playwright file chooser interception
+        if not attached:
+            for sel in ATTACH_BUTTON_RELATIVE_SELECTORS:
+                btns = container.locator(sel)
+                try:
+                    cnt = min(btns.count(), 5)
+                except Exception:
+                    continue
+                for idx in range(cnt):
+                    btn = btns.nth(idx)
+                    try:
+                        if not btn.is_visible(timeout=200):
+                            continue
+                        aria = (btn.get_attribute("aria-label") or "").lower()
+                        if any(skip_tok in aria for skip_tok in ("image", "photo", "gif", "emoji")):
+                            continue
+                        with self._page.expect_file_chooser(timeout=5000) as fc_info:
+                            btn.click(timeout=3000)
+                        fc_info.value.set_files(str(file_path))
+                        attached = True
+                        break
+                    except Exception:
+                        continue
+                if attached:
+                    break
+
+        if not attached:
+            return False, "Could not locate a file attachment input inside LinkedIn chat."
+
+        # Wait briefly for LinkedIn to register and finish uploading the attachment preview
+        stem_lower = file_path.name.lower()[:18]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                container_text = (container.inner_text(timeout=300) or "").lower()
+                if stem_lower in container_text or file_path.suffix.lower() in container_text:
+                    time.sleep(0.8)
+                    return True, f"Attached {file_path.name}"
+                for sel in ATTACHMENT_PREVIEW_SELECTORS:
+                    if container.locator(sel).count() > 0:
+                        time.sleep(0.8)
+                        return True, f"Attached {file_path.name}"
+            except Exception:
+                pass
+            time.sleep(0.35)
+
+        return True, f"Uploaded {file_path.name} (preview text unconfirmed)"
+
     def send(self, contact: dict[str, Any], message: str) -> SendResult:
         if self._page is None:
             raise RuntimeError("PlaywrightSender.start() must be called before send().")
@@ -499,9 +601,23 @@ class PlaywrightSender:
             self._type_multiline_message(composer, message)
             time.sleep(random.uniform(0.6, 1.4))
 
+            attach_note = ""
+            if self.attachment_path is not None:
+                ok, attach_detail = self._attach_resume_file(container, self.attachment_path)
+                if not ok:
+                    shot = self._capture_debug_screenshot(f"attach_failed_{name}")
+                    return SendResult(
+                        status="failed",
+                        details=f"Failed to attach resume for {name}: {attach_detail}. Screenshot: {shot or 'unavailable'}",
+                    )
+                attach_note = f" [{attach_detail}]"
+
             if self.draft_only:
                 keep_bubble_open = True
-                return SendResult(status="drafted", details=f"Typed into verified chat for {name} (draft-only mode).")
+                return SendResult(
+                    status="drafted",
+                    details=f"Typed into verified chat for {name} (draft-only mode).{attach_note}",
+                )
 
             if self.confirm_before_send and self.confirm_callback is not None:
                 decision = self.confirm_callback(contact, message)
@@ -541,7 +657,10 @@ class PlaywrightSender:
 
             send_btn.click()
             time.sleep(random.uniform(1.0, 2.0))
-            return SendResult(status="sent", details=f"Sent via Playwright to {name} (verified header: '{matched_header}').")
+            return SendResult(
+                status="sent",
+                details=f"Sent via Playwright to {name} (verified header: '{matched_header}').{attach_note}",
+            )
 
         except _AuthGateError as exc:
             # Auth/checkpoint gates abort the batch cleanly so the user handles them manually

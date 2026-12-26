@@ -788,6 +788,27 @@ class Database:
             self._conn.execute("DELETE FROM resumes WHERE id = ?", (resume_id,))
         return existing
 
+    def resolve_default_resume(self, default_resume_id: int | None = None) -> dict[str, Any] | None:
+        """Return the configured default resume, falling back to the one marked is_default=1."""
+        if default_resume_id:
+            found = self.get_resume(int(default_resume_id))
+            if found is not None:
+                return found
+        for r in self.list_resumes():
+            if r.get("is_default"):
+                return r
+        return None
+
+    def resolve_resume_file_path(self, resume: dict[str, Any] | None) -> Path | None:
+        """Return the validated local disk Path for an uploaded resume file, if present."""
+        if not resume or not resume.get("file_path"):
+            return None
+        resumes_dir = (self.db_path.parent / "resumes").resolve()
+        candidate = (resumes_dir / Path(str(resume["file_path"])).name).resolve()
+        if not str(candidate).startswith(str(resumes_dir)):
+            return None
+        return candidate if candidate.is_file() else None
+
     # ------------------------------------------------------------------
     # HR & Recruiters Directory
     # ------------------------------------------------------------------

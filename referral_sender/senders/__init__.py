@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..config import AppConfig
 from .assisted import AssistedSender
 from .base import BaseSender, ConfirmCallback, SendResult
@@ -12,6 +14,7 @@ from .playwright_sender import PlaywrightSender
 def build_sender(
     config: AppConfig,
     confirm_callback: ConfirmCallback | None = None,
+    attachment_path: Path | str | None = None,
 ) -> BaseSender:
     if config.mode == "dry_run":
         return DryRunSender()
@@ -25,6 +28,7 @@ def build_sender(
             confirm_before_send=config.confirm_before_send,
             draft_only=config.draft_only,
             confirm_callback=confirm_callback,
+            attachment_path=attachment_path,
         )
     raise ValueError(f"Unsupported sending mode: {config.mode}")
 

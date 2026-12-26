@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .config import AppConfig
@@ -14,6 +15,30 @@ from .senders import BaseSender, ConfirmCallback, build_sender
 from .templating import has_unresolved_placeholders, resolve_message_for_contact
 
 EventCallback = Callable[[dict[str, Any]], None]
+
+
+def resolve_outreach_resume(
+    db: Database,
+    config: AppConfig,
+) -> tuple[dict[str, Any] | None, Path | None, str]:
+    """Return (resume_row, file_path, link_url) when default resume sending is enabled."""
+    if not config.send_resume_with_message:
+        return None, None, ""
+    resume = db.resolve_default_resume(config.default_resume_id)
+    if resume is None:
+        return None, None, ""
+    file_path = db.resolve_resume_file_path(resume)
+    link_url = str(resume.get("external_url") or "").strip()
+    return resume, file_path, link_url
+
+
+def append_resume_link_if_needed(message: str, link_url: str, resume_attach_mode: str) -> str:
+    """Append external resume URL to message when mode is 'link' or 'both'."""
+    if resume_attach_mode not in ("link", "both") or not link_url:
+        return message
+    if link_url in message:
+        return message
+    return f"{message.rstrip()}\n\nResume: {link_url}"
 
 
 @dataclass
@@ -102,6 +127,44 @@ class OutreachRunner:
             self._emit({"type": "done", "summary": summary.to_dict()})
             return summary
 
+        resume_row, resume_file_path, resume_link = resolve_outreach_resume(self.db, self.config)
+        attach_mode = self.config.resume_attach_mode
+        attach_file_for_run: Path | None = None
+        extra_context: dict[str, str] = {}
+
+        if resume_row is not None:
+            extra_context["resume_name"] = str(resume_row.get("name") or "")
+            if resume_link:
+                extra_context["resume_link"] = resume_link
+
+            wants_file = attach_mode in ("attach", "both")
+            if self.config.mode == "playwright" and wants_file:
+                if resume_file_path is not None:
+                    attach_file_for_run = resume_file_path
+                elif attach_mode == "attach" or not resume_link:
+                    err = (
+                        f"Default resume '{resume_row['name']}' has no uploaded file on disk. "
+                        "Upload a PDF/DOCX in Resumes & Recruiters or switch Resume Mode to 'link'."
+                    )
+                    summary.stopped_reason = err
+                    self.db.log_event(mode=self.config.mode, status="failed", details=err)
+                    self._emit({"type": "error", "message": err})
+                    self._emit({"type": "done", "summary": summary.to_dict()})
+                    return summary
+
+            if hasattr(self.sender, "attachment_path"):
+                self.sender.attachment_path = attach_file_for_run
+        elif self.config.send_resume_with_message and self.config.mode == "playwright" and attach_mode in ("attach", "both"):
+            err = (
+                "Sending resume is enabled, but no default resume is configured. "
+                "Add a resume in Resumes & Recruiters and choose it in Settings & Safety."
+            )
+            summary.stopped_reason = err
+            self.db.log_event(mode=self.config.mode, status="failed", details=err)
+            self._emit({"type": "error", "message": err})
+            self._emit({"type": "done", "summary": summary.to_dict()})
+            return summary
+
         self._emit({"type": "start", "mode": self.config.mode, "total": len(contacts)})
         try:
             self.sender.start()
@@ -140,7 +203,10 @@ class OutreachRunner:
                     contact,
                     template_text,
                     prefer_custom_message=self.config.prefer_custom_message,
+                    extra_context=extra_context,
                 )
+                if resume_row is not None and resume_link:
+                    rendered.text = append_resume_link_if_needed(rendered.text, resume_link, attach_mode)
 
                 # Block sending if placeholders are unresolved or message is invalid
                 unresolved = has_unresolved_placeholders(rendered.text)
@@ -208,6 +274,11 @@ class OutreachRunner:
                 else:
                     if result.status == "sent":
                         summary.sent += 1
+                        if resume_row is not None and (
+                            attach_file_for_run is not None
+                            or (attach_mode in ("link", "both") and resume_link)
+                        ):
+                            self.db.mark_resume_outcome(int(resume_row["id"]), "sent")
                     elif result.status == "drafted":
                         summary.drafted += 1
                     elif result.status == "skipped":
@@ -215,13 +286,17 @@ class OutreachRunner:
                     else:
                         summary.failed += 1
 
+                    log_details = result.details
+                    if resume_row is not None and result.status in ("sent", "drafted") and resume_row["name"] not in log_details:
+                        log_details = f"{log_details} (Resume: {resume_row['name']})".strip()
+
                     self.db.record_send_outcome(
                         contact["id"],
                         status=result.status if result.status in ("sent", "drafted", "skipped", "failed") else "failed",
                         mode=self.config.mode,
                         rendered_message=rendered.text,
                         message_source=rendered.source,
-                        details=result.details,
+                        details=log_details,
                     )
 
                 event = {

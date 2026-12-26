@@ -22,7 +22,7 @@ from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import DEFAULT_FLAGS, Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .network_insights import NetworkInsightsController, NetworkInsightsDB
-from .runner import OutreachRunner
+from .runner import OutreachRunner, append_resume_link_if_needed, resolve_outreach_resume
 from .session_manager import (
     clear_session_profile,
     interactive_login_and_save,
@@ -149,6 +149,14 @@ class RunController:
                 self.events = self.events[-200:]
 
     def _confirm_callback(self, contact: dict[str, Any], message: str) -> str:
+        resume_row, resume_file_path, resume_link = resolve_outreach_resume(self.db, self.config)
+        resume_label = ""
+        if resume_row is not None:
+            mode = self.config.resume_attach_mode
+            if mode in ("attach", "both") and resume_file_path is not None:
+                resume_label = f"{resume_row['name']} (file attached: {resume_row.get('file_name') or resume_file_path.name})"
+            elif mode in ("link", "both") and resume_link:
+                resume_label = f"{resume_row['name']} (link included)"
         with self._lock:
             self._confirm_event.clear()
             self._confirm_decision = "skip"
@@ -159,6 +167,7 @@ class RunController:
                 "position": contact["position"],
                 "profile_url": contact["profile_url"],
                 "message": message,
+                "resume_label": resume_label,
             }
 
         while not self._stop_event.is_set():
@@ -687,12 +696,23 @@ def _make_handler(ctx: AppContext):
                     )
                     tpl = ctx.db.get_active_template()
                     tpl_body = tpl["body"] if tpl else ""
+                    resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
+                    extra_ctx: dict[str, str] = {}
+                    if resume_row is not None:
+                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
+                        if resume_link:
+                            extra_ctx["resume_link"] = resume_link
                     for contact in contacts:
                         rendered = resolve_message_for_contact(
                             contact,
                             tpl_body,
                             prefer_custom_message=ctx.config.prefer_custom_message,
+                            extra_context=extra_ctx,
                         )
+                        if resume_row is not None and resume_link:
+                            rendered.text = append_resume_link_if_needed(
+                                rendered.text, resume_link, ctx.config.resume_attach_mode
+                            )
                         unresolved = has_unresolved_placeholders(rendered.text)
                         contact["preview_message"] = rendered.text
                         contact["preview_source"] = rendered.source
@@ -964,10 +984,26 @@ def _make_handler(ctx: AppContext):
                     if tpl_body is None:
                         active = ctx.db.get_active_template()
                         tpl_body = active["body"] if active else ""
+                    resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
+                    extra_ctx: dict[str, str] = {}
+                    if resume_row is not None:
+                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
+                        if resume_link:
+                            extra_ctx["resume_link"] = resume_link
                     rendered = resolve_message_for_contact(
                         contact,
                         tpl_body,
                         prefer_custom_message=ctx.config.prefer_custom_message,
+                        extra_context=extra_ctx,
+                    )
+                    if resume_row is not None and resume_link:
+                        rendered.text = append_resume_link_if_needed(
+                            rendered.text, resume_link, ctx.config.resume_attach_mode
+                        )
+                    resume_file_url = (
+                        f"/api/resumes/{resume_row['id']}/file"
+                        if resume_row is not None and resume_row.get("file_path")
+                        else ""
                     )
                     if action == "preview":
                         self._send_json(
@@ -976,6 +1012,9 @@ def _make_handler(ctx: AppContext):
                                 "source": rendered.source,
                                 "missing_keys": rendered.missing_keys,
                                 "valid": rendered.is_valid and not has_unresolved_placeholders(rendered.text),
+                                "resume_name": resume_row["name"] if resume_row else "",
+                                "resume_file_url": resume_file_url,
+                                "resume_attach_mode": ctx.config.resume_attach_mode if resume_row else "",
                             }
                         )
                         return
@@ -995,6 +1034,9 @@ def _make_handler(ctx: AppContext):
                             "message": rendered.text,
                             "source": rendered.source,
                             "missing_keys": rendered.missing_keys,
+                            "resume_name": resume_row["name"] if resume_row else "",
+                            "resume_file_url": resume_file_url,
+                            "resume_attach_mode": ctx.config.resume_attach_mode if resume_row else "",
                         }
                     )
                     return
@@ -1030,11 +1072,22 @@ def _make_handler(ctx: AppContext):
                     if not contact:
                         self._send_json({"message": tpl_body, "source": "template", "missing_keys": [], "valid": True})
                         return
+                    resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
+                    extra_ctx: dict[str, str] = {}
+                    if resume_row is not None:
+                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
+                        if resume_link:
+                            extra_ctx["resume_link"] = resume_link
                     rendered = resolve_message_for_contact(
                         contact,
                         tpl_body,
                         prefer_custom_message=bool(body.get("prefer_custom_message", ctx.config.prefer_custom_message)),
+                        extra_context=extra_ctx,
                     )
+                    if resume_row is not None and resume_link:
+                        rendered.text = append_resume_link_if_needed(
+                            rendered.text, resume_link, ctx.config.resume_attach_mode
+                        )
                     self._send_json(
                         {
                             "contact_name": contact["full_name"],
@@ -1760,6 +1813,10 @@ def _make_handler(ctx: AppContext):
                     target = (resumes_dir / Path(removed["file_path"]).name).resolve()
                     if str(target).startswith(str(resumes_dir)) and target.is_file():
                         target.unlink(missing_ok=True)
+                if ctx.config.default_resume_id == rid:
+                    ctx.config.default_resume_id = None
+                    ctx.runner.config = ctx.config
+                    save_config(ctx.config, ctx.config_path)
                 self._send_json({"deleted": True, "resumes": ctx.db.list_resumes()})
                 return
 

@@ -11,6 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 VALID_MODES = ("dry_run", "assisted", "playwright")
+VALID_RESUME_ATTACH_MODES = ("attach", "link", "both")
 
 
 @dataclass
@@ -30,6 +31,9 @@ class AppConfig:
     confirm_before_send: bool = True
     draft_only: bool = False
     prefer_custom_message: bool = True
+    send_resume_with_message: bool = False
+    default_resume_id: int | None = None
+    resume_attach_mode: str = "attach"
     db_path: str = "data/referrals.db"
     profile_dir: str = "data/browser_profile"
     screenshots_dir: str = "data/debug_screenshots"
@@ -39,6 +43,14 @@ class AppConfig:
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
             raise ValueError(f"Invalid mode '{self.mode}'. Expected one of {VALID_MODES}.")
+        if self.resume_attach_mode not in VALID_RESUME_ATTACH_MODES:
+            raise ValueError(
+                f"Invalid resume_attach_mode '{self.resume_attach_mode}'. Expected one of {VALID_RESUME_ATTACH_MODES}."
+            )
+        if self.default_resume_id in ("", 0, "0"):
+            self.default_resume_id = None
+        elif self.default_resume_id is not None:
+            self.default_resume_id = int(self.default_resume_id)
         self.daily_limit = max(0, int(self.daily_limit))
         self.connection_daily_limit = max(0, int(self.connection_daily_limit))
         self.connection_min_delay_seconds = max(0, int(self.connection_min_delay_seconds))

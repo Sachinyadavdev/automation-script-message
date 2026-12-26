@@ -619,6 +619,7 @@
         }
         closeModal("modal-resume");
         await loadResumes();
+        document.dispatchEvent(new CustomEvent("app:resumes-updated"));
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -638,6 +639,7 @@
           const outcome = act === "default" ? "set_default" : act;
           await api(`/api/resumes/${id}/mark`, { method: "POST", body: JSON.stringify({ outcome }) });
           await loadResumes();
+          document.dispatchEvent(new CustomEvent("app:resumes-updated"));
           showToast(
             act === "success"
               ? "Recorded resume success!"
@@ -650,6 +652,7 @@
           if (!confirm(`Delete resume "${resume.name}"?`)) return;
           await api(`/api/resumes/${id}`, { method: "DELETE" });
           await loadResumes();
+          document.dispatchEvent(new CustomEvent("app:resumes-updated"));
           showToast("Resume deleted.", "info");
         }
       } catch (err) {

@@ -248,6 +248,7 @@ def resolve_message_for_contact(
     contact: dict[str, Any],
     template: str,
     prefer_custom_message: bool = True,
+    extra_context: dict[str, Any] | None = None,
 ) -> RenderResult:
     """Resolve the personalized message for a contact.
 
@@ -256,6 +257,10 @@ def resolve_message_for_contact(
     Otherwise the shared `template` is rendered.
     """
     context = build_contact_context(contact)
+    if extra_context:
+        for k, v in extra_context.items():
+            if v is not None and str(v).strip():
+                context[normalize_key(str(k))] = str(v).strip()
     custom_message = str(contact.get("custom_message") or "").strip()
 
     if prefer_custom_message and custom_message:

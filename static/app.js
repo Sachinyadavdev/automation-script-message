@@ -5,6 +5,7 @@
     config: {},
     stats: {},
     contacts: [],
+    resumes: [],
     template: null,
     playwrightAvailable: false,
     filterStatus: "all",
@@ -86,6 +87,8 @@
       refreshLivePreview();
     } else if (tabName === "connect") {
       loadConnectionRequests();
+    } else if (tabName === "settings") {
+      loadResumesForSettings();
     } else if (tabName === "logs") {
       loadLogs();
     }
@@ -238,6 +241,67 @@
     }
   }
 
+  function populateDefaultResumeSelect() {
+    const sel = document.getElementById("cfg-default-resume");
+    const statusEl = document.getElementById("cfg-resume-status");
+    const enabled = Boolean(document.getElementById("cfg-send-resume")?.checked);
+    const mode = document.getElementById("cfg-resume-mode")?.value || "attach";
+    if (!sel) return;
+
+    const currentVal = state.config.default_resume_id ? String(state.config.default_resume_id) : "";
+    const opts = [`<option value="">Use default marked in Resumes &amp; Recruiters</option>`];
+    for (const r of state.resumes || []) {
+      const hasFile = Boolean(r.file_path);
+      const hasLink = Boolean(r.external_url);
+      const tag = hasFile && hasLink ? "file + link" : hasFile ? "file" : hasLink ? "link only" : "no file/link";
+      const defLabel = r.is_default ? " ★" : "";
+      opts.push(`<option value="${r.id}">${esc(r.name)}${defLabel} (${tag})</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (currentVal && [...sel.options].some((o) => o.value === currentVal)) {
+      sel.value = currentVal;
+    } else {
+      sel.value = "";
+    }
+
+    sel.disabled = !enabled;
+    const modeEl = document.getElementById("cfg-resume-mode");
+    if (modeEl) modeEl.disabled = !enabled;
+
+    if (!statusEl) return;
+    if (!enabled) {
+      statusEl.textContent = "Resume attachment is currently disabled.";
+      return;
+    }
+    const chosenId = Number(sel.value) || null;
+    const chosen =
+      (chosenId ? (state.resumes || []).find((r) => r.id === chosenId) : null) ||
+      (state.resumes || []).find((r) => r.is_default) ||
+      null;
+    if (!chosen) {
+      statusEl.textContent = "No default resume found yet. Add one in Resumes & Recruiters.";
+      return;
+    }
+    const parts = [];
+    if (mode === "attach" || mode === "both") {
+      parts.push(chosen.file_name ? `File ready: ${chosen.file_name}` : "No file uploaded — upload a PDF/DOCX first");
+    }
+    if (mode === "link" || mode === "both") {
+      parts.push(chosen.external_url ? `Link ready: ${chosen.external_url}` : "No external link saved");
+    }
+    statusEl.textContent = `Active resume: ${chosen.name} — ${parts.join(" · ")}`;
+  }
+
+  async function loadResumesForSettings() {
+    try {
+      const res = await api("/api/resumes");
+      state.resumes = res.resumes || [];
+      populateDefaultResumeSelect();
+    } catch (_) {
+      // keep existing list
+    }
+  }
+
   function hydrateSettings() {
     const cfg = state.config || {};
     document.getElementById("cfg-mode").value = cfg.mode || "dry_run";
@@ -253,6 +317,12 @@
     document.getElementById("cfg-behavior-draft").checked = behavior === "draft";
     document.getElementById("cfg-headless").checked = Boolean(cfg.headless);
     document.getElementById("chk-prefer-custom").checked = cfg.prefer_custom_message !== false;
+
+    const sendResumeEl = document.getElementById("cfg-send-resume");
+    const resumeModeEl = document.getElementById("cfg-resume-mode");
+    if (sendResumeEl) sendResumeEl.checked = Boolean(cfg.send_resume_with_message);
+    if (resumeModeEl) resumeModeEl.value = cfg.resume_attach_mode || "attach";
+    populateDefaultResumeSelect();
 
     const sendNoteChk = document.getElementById("conn-send-note");
     const noteWrap = document.getElementById("conn-note-wrap");
@@ -336,17 +406,19 @@
   }
 
   async function loadStateAndContacts() {
-    const [st, cs] = await Promise.all([
+    const [st, cs, rs] = await Promise.all([
       api("/api/state"),
       api(
         `/api/contacts?status=${encodeURIComponent(state.filterStatus)}` +
           `&search=${encodeURIComponent(state.search)}` +
           `&page=${state.page}&page_size=${state.pageSize}`
       ),
+      api("/api/resumes").catch(() => ({ resumes: [] })),
     ]);
     state.stats = st.stats;
     state.config = st.config;
     state.template = st.template;
+    state.resumes = rs.resumes || [];
     state.playwrightAvailable = st.playwright_available;
     state.contacts = cs.contacts;
     state.totalContacts = cs.total ?? cs.contacts.length;
@@ -607,6 +679,15 @@
         const pc = run.pending_confirmation;
         document.getElementById("confirm-target").textContent = `${pc.full_name} (${pc.position || ""} @ ${pc.company || ""})`;
         document.getElementById("confirm-body").textContent = pc.message;
+        const cr = document.getElementById("confirm-resume");
+        if (cr) {
+          if (pc.resume_label) {
+            cr.textContent = `Resume: ${pc.resume_label}`;
+            cr.classList.remove("hidden");
+          } else {
+            cr.classList.add("hidden");
+          }
+        }
         openModal("modal-confirm");
       } else {
         closeModal("modal-confirm");
@@ -779,12 +860,18 @@
       try {
         if (act === "open") {
           const res = await api(`/api/contacts/${id}/open`, { method: "POST", body: "{}" });
-          toast(res.copied ? `Copied & opened ${contact.full_name}'s profile!` : `Opened profile (${res.clipboard_backend}).`, "success");
+          const resumeNote = res.resume_name && res.resume_file_url ? ` • Attach resume: ${res.resume_name}` : "";
+          toast(
+            (res.copied ? `Copied & opened ${contact.full_name}'s profile!` : `Opened profile (${res.clipboard_backend}).`) + resumeNote,
+            "success"
+          );
         } else if (act === "preview") {
           state.activeModalContact = contact;
           const res = await api(`/api/contacts/${id}/preview`, { method: "POST", body: "{}" });
           document.getElementById("modal-preview-title").textContent = `Message for ${contact.full_name || "Contact"}`;
-          document.getElementById("modal-preview-sub").textContent = `${contact.position || ""} @ ${contact.company || ""} • Source: ${res.source}`;
+          const resumeSub = res.resume_name ? ` • Resume: ${res.resume_name} (${res.resume_attach_mode})` : "";
+          document.getElementById("modal-preview-sub").textContent =
+            `${contact.position || ""} @ ${contact.company || ""} • Source: ${res.source}${resumeSub}`;
           document.getElementById("modal-preview-body").textContent = res.message;
           const warn = document.getElementById("modal-preview-warning");
           if (res.missing_keys && res.missing_keys.length) {
@@ -955,10 +1042,26 @@
       }
     });
 
+    document.getElementById("cfg-send-resume")?.addEventListener("change", populateDefaultResumeSelect);
+    document.getElementById("cfg-default-resume")?.addEventListener("change", () => {
+      const val = document.getElementById("cfg-default-resume").value;
+      state.config.default_resume_id = val ? Number(val) : null;
+      populateDefaultResumeSelect();
+    });
+    document.getElementById("cfg-resume-mode")?.addEventListener("change", populateDefaultResumeSelect);
+    document.getElementById("btn-cfg-manage-resumes")?.addEventListener("click", () => {
+      const tabBtn = document.querySelector('.tab[data-tab="library"]');
+      if (tabBtn) tabBtn.click();
+    });
+    document.addEventListener("app:resumes-updated", () => {
+      loadResumesForSettings();
+    });
+
     // Settings
     document.getElementById("btn-save-config").addEventListener("click", async () => {
       try {
         const selected = document.querySelector('input[name="pw-send-behavior"]:checked')?.value || "review";
+        const defaultResumeVal = document.getElementById("cfg-default-resume")?.value || "";
         const payload = {
           mode: document.getElementById("cfg-mode").value,
           daily_limit: Number(document.getElementById("cfg-daily-limit").value),
@@ -970,18 +1073,23 @@
           confirm_before_send: selected === "review",
           draft_only: selected === "draft",
           headless: document.getElementById("cfg-headless").checked,
+          send_resume_with_message: Boolean(document.getElementById("cfg-send-resume")?.checked),
+          default_resume_id: defaultResumeVal ? Number(defaultResumeVal) : null,
+          resume_attach_mode: document.getElementById("cfg-resume-mode")?.value || "attach",
         };
         const res = await api("/api/config", { method: "PUT", body: JSON.stringify(payload) });
         state.config = res.config;
         renderStats();
         renderConnectionStats();
         updateRunButtonLabel();
+        populateDefaultResumeSelect();
         const labelMap = {
           review: "Review and then send",
           auto: "Full automation (no review)",
           draft: "Draft only",
         };
-        toast(`Settings saved (${labelMap[selected]}).`, "success");
+        const resumeNote = payload.send_resume_with_message ? ` • Resume: ${payload.resume_attach_mode}` : "";
+        toast(`Settings saved (${labelMap[selected]}${resumeNote}).`, "success");
       } catch (err) {
         toast(err.message, "error");
       }

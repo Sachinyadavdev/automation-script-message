@@ -870,6 +870,34 @@
             </div>
           </div>
 
+          <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <label style="margin:0;">Default Resume Attachment</label>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cfg-manage-resumes">Manage Resumes →</button>
+            </div>
+            <label class="toggle-item" style="margin-bottom:10px;">
+              <input id="cfg-send-resume" type="checkbox" />
+              <span><strong>Include default resume with messages</strong> <span class="muted">(attaches PDF/DOCX in Playwright chat and/or appends your resume link)</span></span>
+            </label>
+            <div class="form-grid" id="cfg-resume-controls">
+              <div class="field">
+                <label for="cfg-default-resume">Default Resume to Send</label>
+                <select id="cfg-default-resume" class="input">
+                  <option value="">Use default marked in Resumes &amp; Recruiters</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfg-resume-mode">How to Include Resume</label>
+                <select id="cfg-resume-mode" class="input">
+                  <option value="attach">Attach file in LinkedIn chat (Playwright)</option>
+                  <option value="link">Append resume link to message text</option>
+                  <option value="both">Both (attach file + append link)</option>
+                </select>
+              </div>
+            </div>
+            <p class="muted" id="cfg-resume-status" style="margin:4px 0 0;font-size:12px;"></p>
+          </div>
+
           <div class="toggle-list">
             <label class="toggle-item">
               <input id="cfg-headless" type="checkbox" />
@@ -1086,6 +1114,7 @@
         </div>
       </div>
       <p class="muted" style="margin-top:0;">Message is typed into the LinkedIn composer. Confirm your action:</p>
+      <div id="confirm-resume" class="pill pill-info hidden" style="margin-bottom:8px;"></div>
       <pre id="confirm-body" class="message-preview"></pre>
       <div class="modal-footer">
         <button class="btn btn-danger" data-confirm="quit">Stop Batch</button>
