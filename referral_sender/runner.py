@@ -17,6 +17,21 @@ from .templating import has_unresolved_placeholders, resolve_message_for_contact
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+def build_resume_placeholder_context(db: Database, config: AppConfig) -> dict[str, str]:
+    """Always expose {resume_name} / {resume_link} when a default resume exists in the library."""
+    resume = db.resolve_default_resume(config.default_resume_id)
+    if resume is None:
+        return {}
+    ctx: dict[str, str] = {}
+    name = str(resume.get("name") or "").strip()
+    if name:
+        ctx["resume_name"] = name
+    link = str(resume.get("external_url") or "").strip()
+    if link:
+        ctx["resume_link"] = link
+    return ctx
+
+
 def resolve_outreach_resume(
     db: Database,
     config: AppConfig,
@@ -130,7 +145,7 @@ class OutreachRunner:
         resume_row, resume_file_path, resume_link = resolve_outreach_resume(self.db, self.config)
         attach_mode = self.config.resume_attach_mode
         attach_file_for_run: Path | None = None
-        extra_context: dict[str, str] = {}
+        extra_context: dict[str, str] = build_resume_placeholder_context(self.db, self.config)
 
         if resume_row is not None:
             extra_context["resume_name"] = str(resume_row.get("name") or "")
@@ -154,6 +169,10 @@ class OutreachRunner:
 
             if hasattr(self.sender, "attachment_path"):
                 self.sender.attachment_path = attach_file_for_run
+            if hasattr(self.sender, "attachment_name"):
+                self.sender.attachment_name = (
+                    str(resume_row.get("file_name") or "").strip() if attach_file_for_run is not None else None
+                )
         elif self.config.send_resume_with_message and self.config.mode == "playwright" and attach_mode in ("attach", "both"):
             err = (
                 "Sending resume is enabled, but no default resume is configured. "

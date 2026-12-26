@@ -19,6 +19,7 @@ class _RecordingSender:
 
     def __init__(self):
         self.attachment_path = None
+        self.attachment_name = None
         self.calls: list[tuple[dict, str, Path | None]] = []
 
     def start(self):
@@ -124,6 +125,7 @@ class TestResumeAttachment(unittest.TestCase):
         summary = OutreachRunner(self.db, cfg_attach, sender=sender, sleep_fn=lambda _: None).run()
         self.assertEqual(summary.sent, 1)
         self.assertEqual(sender.calls[0][2], self.pdf_file.resolve())
+        self.assertEqual(sender.attachment_name, "sachin.pdf")
         self.assertNotIn("drive.google.com", sender.calls[0][1])
         self.assertEqual(self.db.get_resume(resume["id"])["sent_count"], 1)
 
@@ -166,6 +168,45 @@ class TestResumeAttachment(unittest.TestCase):
         container = _FakeContainer([img_inp, doc_inp])
         picked = pw_sender._find_document_file_input(container)
         self.assertIs(picked, doc_inp)
+
+    def test_clean_filename_payload_and_thread_selectors_and_send_wait(self):
+        from referral_sender.senders.playwright_sender import (
+            THREAD_CONTAINER_SELECTOR,
+            THREAD_HEADER_NAME_SELECTORS,
+        )
+
+        # Full-page compose pill selectors must match LinkedIn's "New message" view
+        self.assertIn(".artdeco-pill__text", THREAD_HEADER_NAME_SELECTORS)
+        self.assertIn("div.scaffold-layout__detail", THREAD_CONTAINER_SELECTOR)
+
+        # Clean original filename payload (no hex UUID prefix sent to recruiters)
+        pw_sender = PlaywrightSender(
+            self.tmp.name,
+            self.tmp.name,
+            attachment_path=self.pdf_file,
+            attachment_name="Sachin_Yadav_Resume.pdf",
+        )
+        payload = pw_sender._build_file_payload(self.pdf_file)
+        self.assertEqual(payload["name"], "Sachin_Yadav_Resume.pdf")
+        self.assertEqual(payload["mimeType"], "application/pdf")
+        self.assertEqual(payload["buffer"], b"%PDF-1.4 sample")
+
+        # _wait_for_send_enabled must poll until async upload enables Send
+        class _FakeSendBtn:
+            def __init__(self):
+                self.checks = 0
+
+            def is_disabled(self):
+                self.checks += 1
+                return self.checks < 3
+
+        class _FakePage:
+            pass
+
+        pw_sender._page = _FakePage()
+        btn = _FakeSendBtn()
+        self.assertTrue(pw_sender._wait_for_send_enabled(None, btn, "Hello", timeout_s=3.0))
+        self.assertEqual(btn.checks, 3)
 
 
 class TestResumeSettingsAPI(unittest.TestCase):
@@ -238,6 +279,19 @@ class TestResumeSettingsAPI(unittest.TestCase):
         # Deleting the configured default resume clears config.default_resume_id
         self._req("DELETE", f"/api/resumes/{rid}")
         self.assertIsNone(self.ctx.config.default_resume_id)
+
+    def test_resume_name_placeholder_resolves_even_when_sending_disabled(self):
+        self.ctx.db.save_template("T", "Hi {first_name} — {resume_name}", make_active=True)
+        _, cid = self.ctx.db.upsert_contact(
+            {"profile_url": "https://www.linkedin.com/in/hon-pat-lee/", "first_name": "Hon", "full_name": "Hon Pat Lee"}
+        )
+        self.ctx.db.create_resume({"name": "My Uploaded CV", "is_default": True})
+        self.assertFalse(self.ctx.config.send_resume_with_message)
+
+        _, prev = self._req("POST", f"/api/contacts/{cid}/preview", {})
+        self.assertEqual(prev["missing_keys"], [])
+        self.assertIn("My Uploaded CV", prev["message"])
+        self.assertTrue(prev["valid"])
 
 
 if __name__ == "__main__":

@@ -22,7 +22,12 @@ from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import DEFAULT_FLAGS, Database
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .network_insights import NetworkInsightsController, NetworkInsightsDB
-from .runner import OutreachRunner, append_resume_link_if_needed, resolve_outreach_resume
+from .runner import (
+    OutreachRunner,
+    append_resume_link_if_needed,
+    build_resume_placeholder_context,
+    resolve_outreach_resume,
+)
 from .session_manager import (
     clear_session_profile,
     interactive_login_and_save,
@@ -697,11 +702,7 @@ def _make_handler(ctx: AppContext):
                     tpl = ctx.db.get_active_template()
                     tpl_body = tpl["body"] if tpl else ""
                     resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
-                    extra_ctx: dict[str, str] = {}
-                    if resume_row is not None:
-                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
-                        if resume_link:
-                            extra_ctx["resume_link"] = resume_link
+                    extra_ctx: dict[str, str] = build_resume_placeholder_context(ctx.db, ctx.config)
                     for contact in contacts:
                         rendered = resolve_message_for_contact(
                             contact,
@@ -985,11 +986,7 @@ def _make_handler(ctx: AppContext):
                         active = ctx.db.get_active_template()
                         tpl_body = active["body"] if active else ""
                     resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
-                    extra_ctx: dict[str, str] = {}
-                    if resume_row is not None:
-                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
-                        if resume_link:
-                            extra_ctx["resume_link"] = resume_link
+                    extra_ctx: dict[str, str] = build_resume_placeholder_context(ctx.db, ctx.config)
                     rendered = resolve_message_for_contact(
                         contact,
                         tpl_body,
@@ -1073,11 +1070,7 @@ def _make_handler(ctx: AppContext):
                         self._send_json({"message": tpl_body, "source": "template", "missing_keys": [], "valid": True})
                         return
                     resume_row, _, resume_link = resolve_outreach_resume(ctx.db, ctx.config)
-                    extra_ctx: dict[str, str] = {}
-                    if resume_row is not None:
-                        extra_ctx["resume_name"] = str(resume_row.get("name") or "")
-                        if resume_link:
-                            extra_ctx["resume_link"] = resume_link
+                    extra_ctx: dict[str, str] = build_resume_placeholder_context(ctx.db, ctx.config)
                     rendered = resolve_message_for_contact(
                         contact,
                         tpl_body,

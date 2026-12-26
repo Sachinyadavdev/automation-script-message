@@ -8,13 +8,14 @@ Important notes:
 
 from __future__ import annotations
 
+import mimetypes
 import random
 import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from .base import ConfirmCallback, SendResult
 
@@ -49,11 +50,14 @@ OVERLAY_CLOSE_SELECTORS = [
     "header button:has(svg[data-test-icon='close-small'])",
 ]
 
-THREAD_CONTAINER_SELECTOR = "div.msg-thread"
+THREAD_CONTAINER_SELECTOR = "div.msg-thread, div.msg-convo-wrapper, section.msg-convo-wrapper, div.scaffold-layout__detail"
 THREAD_HEADER_NAME_SELECTORS = [
+    ".msg-connections-typeahead__added-recipients .artdeco-pill__text",
+    ".artdeco-pill__text",
     "h2#thread-detail-jump-target",
     ".msg-entity-lockup__entity-title",
     ".msg-thread__link-to-profile",
+    "header .msg-overlay-bubble-header__title",
 ]
 
 COMPOSER_RELATIVE_SELECTORS = [
@@ -69,6 +73,8 @@ SEND_BUTTON_RELATIVE_SELECTORS = [
 ATTACH_BUTTON_RELATIVE_SELECTORS = [
     "button[aria-label*='Attach a file' i]",
     "button[aria-label*='Attach file' i]",
+    "button[title*='Attach a file' i]",
+    "button[title*='Attach' i]",
     "button.msg-form__attach-button",
     "button[aria-label*='Attach' i]",
 ]
@@ -236,6 +242,7 @@ class PlaywrightSender:
         draft_only: bool = False,
         confirm_callback: ConfirmCallback | None = None,
         attachment_path: Path | str | None = None,
+        attachment_name: str | None = None,
     ) -> None:
         self.profile_dir = Path(profile_dir)
         self.screenshots_dir = Path(screenshots_dir)
@@ -244,6 +251,7 @@ class PlaywrightSender:
         self.draft_only = draft_only
         self.confirm_callback = confirm_callback
         self.attachment_path = Path(attachment_path) if attachment_path else None
+        self.attachment_name = (attachment_name or "").strip() or None
 
         self._pw = None
         self._context = None
@@ -434,20 +442,35 @@ class PlaywrightSender:
                             pass
                     return bubble, OVERLAY_HEADER_NAME_SELECTORS, header_text
 
-            # 2) Check full-page /messaging/thread/ view
+            # 2) Check full-page /messaging/ view (handles both thread view & new-message compose pills)
             if "/messaging/" in (self._page.url or "").lower():
                 threads = self._page.locator(THREAD_CONTAINER_SELECTOR)
                 try:
-                    if threads.count() > 0 and threads.first.is_visible(timeout=200):
-                        thread = threads.first
-                        header_text, header_hrefs = self._read_container_recipient(thread, THREAD_HEADER_NAME_SELECTORS)
-                        if _recipient_matches_contact(header_text, header_hrefs, contact):
-                            return thread, THREAD_HEADER_NAME_SELECTORS, header_text
+                    t_count = min(threads.count(), 4)
                 except Exception:
-                    pass
+                    t_count = 0
+                for idx in range(t_count):
+                    thread = threads.nth(idx)
+                    try:
+                        if not thread.is_visible(timeout=200):
+                            continue
+                    except Exception:
+                        continue
+                    header_text, header_hrefs = self._read_container_recipient(thread, THREAD_HEADER_NAME_SELECTORS)
+                    if _recipient_matches_contact(header_text, header_hrefs, contact):
+                        return thread, THREAD_HEADER_NAME_SELECTORS, header_text
 
             time.sleep(0.3)
         return None, [], ""
+
+    def _build_file_payload(self, file_path: Path) -> dict[str, Any]:
+        clean_name = Path(self.attachment_name or file_path.name).name
+        mime_type, _ = mimetypes.guess_type(clean_name)
+        return {
+            "name": clean_name,
+            "mimeType": mime_type or "application/pdf",
+            "buffer": file_path.read_bytes(),
+        }
 
     def _type_multiline_message(self, composer, message: str) -> None:
         assert self._page is not None
@@ -455,16 +478,69 @@ class PlaywrightSender:
         # Clear any existing draft text cleanly
         self._page.keyboard.press("Control+A")
         self._page.keyboard.press("Backspace")
-        time.sleep(random.uniform(0.2, 0.5))
+        time.sleep(random.uniform(0.2, 0.45))
 
         lines = message.split("\n")
         for idx, line in enumerate(lines):
             if line:
                 self._page.keyboard.insert_text(line)
-                time.sleep(random.uniform(0.05, 0.18))
+                time.sleep(random.uniform(0.04, 0.14))
             if idx < len(lines) - 1:
                 self._page.keyboard.press("Shift+Enter")
-                time.sleep(random.uniform(0.04, 0.12))
+                time.sleep(random.uniform(0.04, 0.1))
+
+        # Trigger input/change events so LinkedIn's Ember/ProseMirror state reliably enables Send
+        try:
+            composer.evaluate(
+                """el => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }"""
+            )
+        except Exception:
+            pass
+
+    def _wait_for_send_enabled(self, composer, send_btn, message: str, timeout_s: float = 14.0) -> bool:
+        """Wait for LinkedIn to finish attachment upload / composer sync and enable the Send button."""
+        assert self._page is not None
+        deadline = time.monotonic() + timeout_s
+        nudged = False
+        retyped = False
+        start = time.monotonic()
+        while time.monotonic() < deadline:
+            try:
+                if not send_btn.is_disabled():
+                    return True
+            except Exception:
+                pass
+
+            elapsed = time.monotonic() - start
+            # After 1.6s, nudge composer state once in case LinkedIn didn't react to insert_text
+            if not nudged and elapsed >= 1.6:
+                nudged = True
+                try:
+                    current_text = (composer.inner_text(timeout=300) or "").strip()
+                    if not current_text and not retyped:
+                        retyped = True
+                        self._type_multiline_message(composer, message)
+                    else:
+                        composer.click(timeout=1500)
+                        self._page.keyboard.press("End")
+                        self._page.keyboard.type(" ")
+                        self._page.keyboard.press("Backspace")
+                        composer.evaluate(
+                            """el => {
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }"""
+                        )
+                except Exception:
+                    pass
+            time.sleep(0.4)
+        try:
+            return not send_btn.is_disabled()
+        except Exception:
+            return False
 
     def _find_document_file_input(self, container):
         """Return a document-capable <input type='file'> inside the chat container, skipping image-only inputs."""
@@ -494,15 +570,21 @@ class PlaywrightSender:
         if not file_path.is_file():
             return False, f"Resume file not found: {file_path}"
 
+        display_name = Path(self.attachment_name or file_path.name).name
+        payload = self._build_file_payload(file_path)
         attached = False
-        # Strategy 1: set directly on existing document file input (avoids OS dialog)
+        # Strategy 1: set directly on existing document file input (avoids OS dialog, uses clean filename)
         file_input = self._find_document_file_input(container)
         if file_input is not None:
             try:
-                file_input.set_input_files(str(file_path))
+                file_input.set_input_files(payload)
                 attached = True
             except Exception:
-                attached = False
+                try:
+                    file_input.set_input_files(str(file_path))
+                    attached = True
+                except Exception:
+                    attached = False
 
         # Strategy 2: click the document attach button using Playwright file chooser interception
         if not attached:
@@ -518,11 +600,16 @@ class PlaywrightSender:
                         if not btn.is_visible(timeout=200):
                             continue
                         aria = (btn.get_attribute("aria-label") or "").lower()
-                        if any(skip_tok in aria for skip_tok in ("image", "photo", "gif", "emoji")):
+                        title = (btn.get_attribute("title") or "").lower()
+                        combined = f"{aria} {title}"
+                        if any(skip_tok in combined for skip_tok in ("image", "photo", "gif", "emoji")):
                             continue
                         with self._page.expect_file_chooser(timeout=5000) as fc_info:
                             btn.click(timeout=3000)
-                        fc_info.value.set_files(str(file_path))
+                        try:
+                            fc_info.value.set_files(payload)
+                        except Exception:
+                            fc_info.value.set_files(str(file_path))
                         attached = True
                         break
                     except Exception:
@@ -533,24 +620,24 @@ class PlaywrightSender:
         if not attached:
             return False, "Could not locate a file attachment input inside LinkedIn chat."
 
-        # Wait briefly for LinkedIn to register and finish uploading the attachment preview
-        stem_lower = file_path.name.lower()[:18]
-        deadline = time.monotonic() + 5.0
+        # Wait for LinkedIn to register the attachment preview before checking Send
+        stem_lower = display_name.lower()[:18]
+        deadline = time.monotonic() + 7.0
         while time.monotonic() < deadline:
             try:
                 container_text = (container.inner_text(timeout=300) or "").lower()
                 if stem_lower in container_text or file_path.suffix.lower() in container_text:
-                    time.sleep(0.8)
-                    return True, f"Attached {file_path.name}"
+                    time.sleep(1.0)
+                    return True, f"Attached {display_name}"
                 for sel in ATTACHMENT_PREVIEW_SELECTORS:
                     if container.locator(sel).count() > 0:
-                        time.sleep(0.8)
-                        return True, f"Attached {file_path.name}"
+                        time.sleep(1.0)
+                        return True, f"Attached {display_name}"
             except Exception:
                 pass
             time.sleep(0.35)
 
-        return True, f"Uploaded {file_path.name} (preview text unconfirmed)"
+        return True, f"Uploaded {display_name} (preview text unconfirmed)"
 
     def send(self, contact: dict[str, Any], message: str) -> SendResult:
         if self._page is None:
@@ -576,10 +663,37 @@ class PlaywrightSender:
                     details="No Message button found on this profile's main card (may not be a 1st-degree connection or restricts DMs).",
                 )
 
-            msg_btn.click()
-            time.sleep(random.uniform(1.0, 2.0))
+            try:
+                msg_href = msg_btn.get_attribute("href") or ""
+            except Exception:
+                msg_href = ""
 
-            container, header_selectors, matched_header = self._find_verified_container(contact, timeout_ms=9000)
+            try:
+                msg_btn.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            msg_btn.click()
+            time.sleep(random.uniform(1.0, 1.8))
+
+            container, header_selectors, matched_header = self._find_verified_container(contact, timeout_ms=4500)
+            # Retry once if LinkedIn swallowed the first Message click or rendered slowly
+            if container is None:
+                if "/messaging/" in msg_href.lower():
+                    abs_href = urljoin("https://www.linkedin.com", msg_href)
+                    try:
+                        self._page.goto(abs_href, wait_until="domcontentloaded", timeout=35000)
+                        time.sleep(random.uniform(1.0, 1.8))
+                    except Exception:
+                        pass
+                else:
+                    retry_btn = self._find_profile_message_button(contact, timeout_ms=3000)
+                    if retry_btn is not None:
+                        try:
+                            retry_btn.click(timeout=4000)
+                        except Exception:
+                            pass
+                container, header_selectors, matched_header = self._find_verified_container(contact, timeout_ms=8000)
+
             if container is None:
                 shot = self._capture_debug_screenshot(f"unverified_recipient_{name}")
                 return SendResult(
@@ -604,6 +718,12 @@ class PlaywrightSender:
             attach_note = ""
             if self.attachment_path is not None:
                 ok, attach_detail = self._attach_resume_file(container, self.attachment_path)
+                if not ok:
+                    # Re-locate verified container once in case LinkedIn SPA re-rendered the bubble
+                    refreshed, ref_hdrs, ref_matched = self._find_verified_container(contact, timeout_ms=4000)
+                    if refreshed is not None:
+                        container, header_selectors, matched_header = refreshed, ref_hdrs, ref_matched
+                        ok, attach_detail = self._attach_resume_file(container, self.attachment_path)
                 if not ok:
                     shot = self._capture_debug_screenshot(f"attach_failed_{name}")
                     return SendResult(
@@ -649,10 +769,11 @@ class PlaywrightSender:
                     details=f"Send button not found inside {name}'s chat. Screenshot: {shot or 'unavailable'}",
                 )
 
-            if send_btn.is_disabled():
+            if not self._wait_for_send_enabled(composer, send_btn, message, timeout_s=14.0):
+                shot = self._capture_debug_screenshot(f"send_disabled_{name}")
                 return SendResult(
                     status="failed",
-                    details=f"Send button remained disabled after inserting message for {name}.",
+                    details=f"Send button remained disabled after inserting message for {name}. Screenshot: {shot or 'unavailable'}",
                 )
 
             send_btn.click()
