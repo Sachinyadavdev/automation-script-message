@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 from .analytics import build_dashboard_analytics
 from .config import PROJECT_ROOT, AppConfig, save_config
 from .database import DEFAULT_FLAGS, Database
+from .easy_apply import EasyApplyController, normalize_linkedin_job_url
 from .importer import import_bytes, import_file, map_row_to_contact, parse_csv_text, parse_xlsx_bytes
 from .network_insights import NetworkInsightsController, NetworkInsightsDB
 from .runner import (
@@ -58,6 +59,7 @@ RESUME_ID_RE = re.compile(r"^/api/resumes/(\d+)$")
 RESUME_ACTION_RE = re.compile(r"^/api/resumes/(\d+)/(mark|file)$")
 RECRUITER_ID_RE = re.compile(r"^/api/recruiters/(\d+)$")
 RECRUITER_ACTION_RE = re.compile(r"^/api/recruiters/(\d+)/(send|mark-success)$")
+JOB_ID_RE = re.compile(r"^/api/jobs/(\d+)$")
 
 ALLOWED_RESUME_EXTENSIONS = {".pdf", ".doc", ".docx", ".txt", ".rtf"}
 MAX_RESUME_BYTES = 10 * 1024 * 1024
@@ -523,14 +525,19 @@ class AppContext:
         self.insights = NetworkInsightsController(
             self.insights_db,
             config,
-            is_other_runner_busy=lambda: self.runner.running,
+            is_other_runner_busy=lambda: self.runner.running or self.easy_apply.running,
             on_profile_updated=lambda url: sync_single_profile(self.db, self.insights_db, url),
             on_follow_updated=lambda url, st: self.db.set_follow_by_url(url, st),
+        )
+        self.easy_apply = EasyApplyController(
+            db,
+            config,
+            is_other_runner_busy=lambda: self.runner.running or self.insights.running,
         )
         self.session = SessionController(
             config,
             insights_db=self.insights_db,
-            is_busy_fn=lambda: self.runner.running or self.insights.running,
+            is_busy_fn=lambda: self.runner.running or self.insights.running or self.easy_apply.running,
         )
         self._ensure_default_template()
 
@@ -913,6 +920,57 @@ def _make_handler(ctx: AppContext):
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/csv; charset=utf-8")
                     self.send_header("Content-Disposition", 'attachment; filename="hr_recruiters.csv"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                if path == "/api/jobs/state":
+                    self._send_json(
+                        {
+                            "stats": ctx.easy_apply.store.get_stats(),
+                            "settings": ctx.easy_apply.store.get_settings(),
+                            "job_run": ctx.easy_apply.status(),
+                            "resumes": ctx.db.list_resumes(),
+                            "playwright_available": is_playwright_available(),
+                        }
+                    )
+                    return
+
+                if path == "/api/jobs":
+                    status_filter = query.get("status", ["all"])[0]
+                    search = query.get("search", [""])[0]
+                    page = max(1, int(query.get("page", ["1"])[0]))
+                    page_size = min(200, max(1, int(query.get("page_size", ["50"])[0])))
+                    offset = (page - 1) * page_size
+                    total = ctx.easy_apply.store.count_jobs(status=status_filter, search=search)
+                    total_pages = max(1, (total + page_size - 1) // page_size)
+                    if page > total_pages:
+                        page = total_pages
+                        offset = (page - 1) * page_size
+                    jobs = ctx.easy_apply.store.list_jobs(
+                        status=status_filter,
+                        search=search,
+                        limit=page_size,
+                        offset=offset,
+                    )
+                    self._send_json(
+                        {
+                            "jobs": jobs,
+                            "stats": ctx.easy_apply.store.get_stats(),
+                            "total": total,
+                            "page": page,
+                            "page_size": page_size,
+                            "total_pages": total_pages,
+                        }
+                    )
+                    return
+
+                if path == "/api/jobs/export":
+                    data = ctx.easy_apply.store.export_csv_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="easy_apply_jobs.csv"')
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -1467,6 +1525,86 @@ def _make_handler(ctx: AppContext):
                     )
                     return
 
+                if path == "/api/jobs/discover":
+                    body = self._read_json()
+                    self._send_json(
+                        ctx.easy_apply.start_discover(
+                            source_url=str(body.get("source_url") or ""),
+                            max_jobs=max(1, min(100, int(body.get("max_jobs", 25)))),
+                            max_scrolls=max(1, min(30, int(body.get("max_scrolls", 10)))),
+                        )
+                    )
+                    return
+
+                if path == "/api/jobs/apply":
+                    body = self._read_json()
+                    raw_ids = body.get("job_ids")
+                    job_ids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) and raw_ids else None
+                    limit = int(body["limit"]) if body.get("limit") else None
+                    self._send_json(ctx.easy_apply.start_apply(job_ids=job_ids, limit=limit))
+                    return
+
+                if path == "/api/jobs/add":
+                    body = self._read_json()
+                    raw_text = str(body.get("urls_text") or "")
+                    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+                    if not lines:
+                        raise ValueError("Paste at least one LinkedIn job URL or job ID.")
+                    inserted = 0
+                    updated = 0
+                    skipped_applied = 0
+                    errors: list[str] = []
+                    for idx, line in enumerate(lines, start=1):
+                        try:
+                            url, jid = normalize_linkedin_job_url(line)
+                            outcome, _ = ctx.easy_apply.store.upsert_job(
+                                {
+                                    "job_url": url,
+                                    "job_id": jid,
+                                    "title": str(body.get("title") or "").strip(),
+                                    "company": str(body.get("company") or "").strip(),
+                                    "is_easy_apply": True,
+                                }
+                            )
+                            if outcome == "inserted":
+                                inserted += 1
+                            elif outcome == "updated":
+                                updated += 1
+                            else:
+                                skipped_applied += 1
+                        except ValueError as exc:
+                            errors.append(f"Line {idx}: {exc}")
+                    self._send_json(
+                        {
+                            "summary": {
+                                "inserted": inserted,
+                                "updated": updated,
+                                "skipped_applied": skipped_applied,
+                                "skipped_invalid": len(errors),
+                                "errors": errors,
+                            },
+                            "stats": ctx.easy_apply.store.get_stats(),
+                        }
+                    )
+                    return
+
+                if path == "/api/jobs/reset":
+                    body = self._read_json()
+                    count = ctx.easy_apply.store.reset_statuses(str(body.get("from_status") or "all_retryable"))
+                    self._send_json({"reset": count, "stats": ctx.easy_apply.store.get_stats()})
+                    return
+
+                if path == "/api/jobs/confirm":
+                    body = self._read_json()
+                    accepted = ctx.easy_apply.submit_confirmation(str(body.get("decision") or "skip"))
+                    self._send_json({"accepted": accepted})
+                    return
+
+                if path == "/api/jobs/stop":
+                    ctx.easy_apply.stop()
+                    self._send_json({"stopping": True})
+                    return
+
                 if path == "/api/profile/flag":
                     body = self._read_json()
                     url = normalize_linkedin_url(body.get("profile_url"))
@@ -1634,6 +1772,12 @@ def _make_handler(ctx: AppContext):
                     )
                     return
 
+                if path == "/api/jobs/settings":
+                    body = self._read_json()
+                    saved = ctx.easy_apply.store.save_settings(body)
+                    self._send_json({"settings": saved, "stats": ctx.easy_apply.store.get_stats()})
+                    return
+
                 if path == "/api/config":
                     body = self._read_json()
                     merged = ctx.config.to_dict()
@@ -1642,6 +1786,7 @@ def _make_handler(ctx: AppContext):
                     ctx.config = updated
                     ctx.runner.config = updated
                     ctx.insights.config = updated
+                    ctx.easy_apply.config = updated
                     ctx.session.config = updated
                     save_config(updated, ctx.config_path)
                     self._send_json({"config": updated.to_dict()})
@@ -1692,6 +1837,22 @@ def _make_handler(ctx: AppContext):
                         self._send_error_json("Resume not found", status=HTTPStatus.NOT_FOUND)
                         return
                     self._send_json({"resume": updated, "resumes": ctx.db.list_resumes()})
+                except ValueError as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            job_match = JOB_ID_RE.match(parsed.path)
+            if job_match:
+                jid = int(job_match.group(1))
+                try:
+                    body = self._read_json()
+                    updated = ctx.easy_apply.store.update_job(jid, body)
+                    if updated is None:
+                        self._send_error_json("Job not found", status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"job": updated, "stats": ctx.easy_apply.store.get_stats()})
                 except ValueError as exc:
                     self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
                 except Exception as exc:
@@ -1810,7 +1971,19 @@ def _make_handler(ctx: AppContext):
                     ctx.config.default_resume_id = None
                     ctx.runner.config = ctx.config
                     save_config(ctx.config, ctx.config_path)
+                if ctx.easy_apply.store.get_settings().get("default_resume_id") == rid:
+                    ctx.easy_apply.store.save_settings({"default_resume_id": None})
                 self._send_json({"deleted": True, "resumes": ctx.db.list_resumes()})
+                return
+
+            job_match = JOB_ID_RE.match(parsed.path)
+            if job_match:
+                jid = int(job_match.group(1))
+                deleted = ctx.easy_apply.store.delete_job(jid)
+                if not deleted:
+                    self._send_error_json("Job not found", status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"deleted": True, "stats": ctx.easy_apply.store.get_stats()})
                 return
 
             rec_match = RECRUITER_ID_RE.match(parsed.path)
@@ -1898,6 +2071,7 @@ def run_web_app(
     finally:
         ctx.runner.stop_run()
         ctx.insights.stop()
+        ctx.easy_apply.stop()
         server.server_close()
         ctx.db.close()
         ctx.insights_db.close()

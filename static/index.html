@@ -83,6 +83,7 @@
       <button class="tab" data-tab="network">My Network &amp; Contacts</button>
       <button class="tab" data-tab="draft">Message Draft</button>
       <button class="tab" data-tab="library">Resumes &amp; Recruiters</button>
+      <button class="tab" data-tab="jobs">Easy Apply Jobs</button>
       <button class="tab" data-tab="settings">Settings &amp; Safety</button>
       <button class="tab" data-tab="logs">Activity Log</button>
     </nav>
@@ -790,6 +791,228 @@
       </div>
     </main>
 
+    <!-- TAB: EASY APPLY JOBS -->
+    <main class="tab-panel" id="panel-jobs">
+      <div class="stats-grid" id="ea-kpi-grid" style="margin-bottom:12px;">
+        <button class="stat-card ea-stat-card active" data-ea-filter="all">
+          <span class="stat-label">Total Jobs</span>
+          <span class="stat-value" id="ea-stat-total">0</span>
+        </button>
+        <button class="stat-card ea-stat-card" data-ea-filter="discovered">
+          <span class="stat-label">Ready to Apply</span>
+          <span class="stat-value accent-blue" id="ea-stat-discovered">0</span>
+        </button>
+        <button class="stat-card ea-stat-card" data-ea-filter="applied">
+          <span class="stat-label">Applied</span>
+          <span class="stat-value accent-green" id="ea-stat-applied">0</span>
+        </button>
+        <button class="stat-card ea-stat-card" data-ea-filter="needs_input">
+          <span class="stat-label">Needs Input</span>
+          <span class="stat-value accent-amber" id="ea-stat-needs-input">0</span>
+        </button>
+        <button class="stat-card ea-stat-card" data-ea-filter="skipped">
+          <span class="stat-label">Skipped</span>
+          <span class="stat-value accent-slate" id="ea-stat-skipped">0</span>
+        </button>
+        <button class="stat-card ea-stat-card" data-ea-filter="failed">
+          <span class="stat-label">Failed</span>
+          <span class="stat-value accent-red" id="ea-stat-failed">0</span>
+        </button>
+      </div>
+
+      <div id="ea-job-banner" class="run-banner hidden">
+        <div class="run-banner-info">
+          <span class="spinner" id="ea-spinner"></span>
+          <strong id="ea-job-title">Easy Apply running…</strong>
+          <span id="ea-job-detail" class="muted"></span>
+        </div>
+        <div class="run-banner-actions">
+          <button type="button" id="btn-ea-stop" class="btn btn-danger btn-sm">Stop</button>
+        </div>
+      </div>
+
+      <section class="card" style="margin-bottom:14px;">
+        <div class="card-header">
+          <div>
+            <h2>Easy Apply Search &amp; Auto-Fill Profile</h2>
+            <p class="muted">Configure LinkedIn Easy Apply search filters (<code>f_AL=true</code>), safety limits, default resume, and answers for recruiter screening questions.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="pill pill-info" id="ea-quota-pill">Today: 0 / 15</span>
+            <button type="button" id="btn-ea-save-settings" class="btn btn-primary btn-sm">Save Easy Apply Settings</button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="ea-keywords">Search Keywords</label>
+            <input id="ea-keywords" class="input" placeholder="e.g. Full Stack Developer, Python Engineer" />
+          </div>
+          <div class="field">
+            <label for="ea-location">Location</label>
+            <input id="ea-location" class="input" placeholder="e.g. India, Bengaluru, Remote" />
+          </div>
+          <div class="field">
+            <label for="ea-date-posted">Date Posted</label>
+            <select id="ea-date-posted" class="input">
+              <option value="24h">Past 24 hours</option>
+              <option value="week">Past week</option>
+              <option value="month">Past month</option>
+              <option value="any">Any time</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ea-resume">Resume for Easy Apply</label>
+            <select id="ea-resume" class="input">
+              <option value="">Use app default resume</option>
+            </select>
+          </div>
+          <div class="field span-2">
+            <label for="ea-custom-url">Custom LinkedIn Jobs Search URL (optional — overrides Keywords/Location)</label>
+            <input id="ea-custom-url" class="input" type="url" placeholder="https://www.linkedin.com/jobs/search/?keywords=...&amp;f_AL=true" />
+          </div>
+          <div class="field">
+            <label for="ea-max-run">Max Jobs Per Run</label>
+            <input id="ea-max-run" class="input" type="number" min="1" max="100" value="10" />
+          </div>
+          <div class="field">
+            <label for="ea-daily-limit">Daily Apply Limit (0 = unlimited)</label>
+            <input id="ea-daily-limit" class="input" type="number" min="0" max="200" value="15" />
+          </div>
+          <div class="field">
+            <label for="ea-min-delay">Min Delay Between Jobs (sec)</label>
+            <input id="ea-min-delay" class="input" type="number" min="0" max="600" value="15" />
+          </div>
+          <div class="field">
+            <label for="ea-max-delay">Max Delay Between Jobs (sec)</label>
+            <input id="ea-max-delay" class="input" type="number" min="0" max="900" value="35" />
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:18px;margin:8px 0 12px;">
+          <label class="toggle-item" style="margin:0;">
+            <input id="ea-remote-only" type="checkbox" />
+            <span>Remote only (<code>f_WT=2</code>)</span>
+          </label>
+          <label class="toggle-item" style="margin:0;">
+            <input id="ea-auto-submit" type="checkbox" />
+            <span><strong>Full auto-submit</strong> <span class="muted">(off = pauses for your review before clicking Submit)</span></span>
+          </label>
+        </div>
+
+        <details style="margin-top:6px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--text-secondary);">Screening Answers &amp; Filters (Phone, Experience, CTC, Notice, Blacklist, Custom Rules)</summary>
+          <div class="form-grid" style="margin-top:12px;">
+            <div class="field">
+              <label for="ea-phone">Phone / Mobile</label>
+              <input id="ea-phone" class="input" placeholder="+91 98765 43210" />
+            </div>
+            <div class="field">
+              <label for="ea-email">Email (optional override)</label>
+              <input id="ea-email" class="input" type="email" placeholder="you@example.com" />
+            </div>
+            <div class="field">
+              <label for="ea-city">City / Current Location</label>
+              <input id="ea-city" class="input" placeholder="Bengaluru, India" />
+            </div>
+            <div class="field">
+              <label for="ea-years">Total Years of Experience</label>
+              <input id="ea-years" class="input" placeholder="4" />
+            </div>
+            <div class="field">
+              <label for="ea-current-ctc">Current CTC / Salary</label>
+              <input id="ea-current-ctc" class="input" placeholder="e.g. 12 LPA" />
+            </div>
+            <div class="field">
+              <label for="ea-expected-ctc">Expected CTC / Salary</label>
+              <input id="ea-expected-ctc" class="input" placeholder="e.g. 18 LPA" />
+            </div>
+            <div class="field">
+              <label for="ea-notice">Notice Period</label>
+              <input id="ea-notice" class="input" placeholder="e.g. 0 / Immediate" />
+            </div>
+            <div class="field">
+              <label for="ea-work-auth">Legally Authorized to Work?</label>
+              <select id="ea-work-auth" class="input">
+                <option value="Yes">Yes</option>
+                <option value="No">No</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ea-sponsorship">Require Visa Sponsorship?</label>
+              <select id="ea-sponsorship" class="input">
+                <option value="No">No</option>
+                <option value="Yes">Yes</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ea-blacklist">Blacklist Companies (comma-separated)</label>
+              <input id="ea-blacklist" class="input" placeholder="e.g. Company A, Agency B" />
+            </div>
+            <div class="field">
+              <label for="ea-exclude-titles">Exclude Title Words (comma-separated)</label>
+              <input id="ea-exclude-titles" class="input" placeholder="intern, unpaid, sales executive" />
+            </div>
+            <div class="field">
+              <label for="ea-required-words">Required Title Words (optional)</label>
+              <input id="ea-required-words" class="input" placeholder="e.g. engineer, developer, python" />
+            </div>
+            <div class="field span-2">
+              <label for="ea-custom-answers">Custom Screening Rules (one per line: <code>keyword = answer</code>)</label>
+              <textarea id="ea-custom-answers" class="textarea" rows="4" placeholder="python = 4&#10;react = 4&#10;node = 3&#10;relocate = Yes&#10;typescript = 3"></textarea>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="ea-search" type="search" class="input search-input" placeholder="Search job title, company, location, ID…" />
+          <select id="ea-status-filter" class="input select-sm">
+            <option value="all">All statuses</option>
+            <option value="discovered">Ready to apply</option>
+            <option value="applied">Applied</option>
+            <option value="needs_input">Needs input</option>
+            <option value="failed_or_needs_input">Failed / Needs Input</option>
+            <option value="skipped">Skipped</option>
+            <option value="failed">Failed only</option>
+          </select>
+          <button type="button" id="btn-ea-discover" class="btn btn-secondary btn-sm">Scrape Easy Apply Jobs</button>
+          <button type="button" id="btn-ea-add" class="btn btn-secondary btn-sm">+ Add Job URL(s)</button>
+        </div>
+        <div class="toolbar-right">
+          <button type="button" id="btn-ea-reset" class="btn btn-ghost btn-sm">Reset Failed / Needs Input</button>
+          <a href="/api/jobs/export" class="btn btn-ghost btn-sm">Export CSV</a>
+          <button type="button" id="btn-ea-start-apply" class="btn btn-primary btn-sm">Start Easy Apply</button>
+        </div>
+      </div>
+
+      <div class="card table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Job Title</th>
+              <th>Company &amp; Location</th>
+              <th>Status / Notes</th>
+              <th>Resume</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="ea-tbody">
+            <tr><td colspan="5" class="empty-state">No jobs tracked yet. Click <strong>Scrape Easy Apply Jobs</strong> or <strong>+ Add Job URL(s)</strong>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination-bar">
+        <span class="muted" id="ea-page-info">Showing 0 jobs</span>
+        <div class="pagination-controls">
+          <button type="button" id="btn-ea-prev" class="btn btn-secondary btn-sm">← Prev</button>
+          <span class="muted" id="ea-page-label">Page 1 / 1</span>
+          <button type="button" id="btn-ea-next" class="btn btn-secondary btn-sm">Next →</button>
+        </div>
+      </div>
+    </main>
+
     <!-- TAB 3: SETTINGS & SAFETY -->
     <main class="tab-panel" id="panel-settings">
       <div class="split-grid">
@@ -1387,11 +1610,64 @@
     </div>
   </div>
 
+  <!-- MODAL: Add LinkedIn Easy Apply Job URL(s) -->
+  <div id="modal-ea-add" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Add LinkedIn Job URL(s)</h3>
+          <p class="muted">Paste one LinkedIn job URL or numeric job ID per line (including jobs shared by recruiters).</p>
+        </div>
+        <button class="icon-btn" id="btn-ea-add-close" aria-label="Close">×</button>
+      </div>
+      <form id="form-ea-add">
+        <div class="field">
+          <label for="ea-add-urls">Job URLs / IDs *</label>
+          <textarea id="ea-add-urls" class="textarea" rows="6" required placeholder="https://www.linkedin.com/jobs/view/1234567890/&#10;https://www.linkedin.com/jobs/search/?currentJobId=9876543210"></textarea>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="ea-add-title">Title (optional)</label>
+            <input id="ea-add-title" class="input" placeholder="Auto-read on apply if blank" />
+          </div>
+          <div class="field">
+            <label for="ea-add-company">Company (optional)</label>
+            <input id="ea-add-company" class="input" placeholder="Auto-read on apply if blank" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-ea-add-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add Job(s)</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Review Easy Apply Before Submit -->
+  <div id="modal-ea-confirm" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Review Easy Apply Submission</h3>
+          <p id="ea-confirm-target" class="muted"></p>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:0;">Ready to click <strong>Submit application</strong> on LinkedIn. Review auto-filled fields:</p>
+      <pre id="ea-confirm-answers" class="message-preview"></pre>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger" data-ea-confirm="quit">Stop Batch</button>
+        <button type="button" class="btn btn-secondary" data-ea-confirm="skip">Skip Job</button>
+        <button type="button" class="btn btn-primary" data-ea-confirm="submit">Submit Now</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
   <script src="/actions.js"></script>
   <script src="/app.js"></script>
   <script src="/network_insights.js"></script>
   <script src="/library.js"></script>
+  <script src="/easy_apply.js"></script>
   <script src="/dashboard.js"></script>
   <script src="/session.js"></script>
 </body>
